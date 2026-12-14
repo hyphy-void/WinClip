@@ -1,0 +1,46 @@
+; Install only on a selected Bluetooth Audio Sink child PDO.
+[Version]
+Signature="$Windows NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=06/20/2006,0.1.0.0
+CatalogFile=L2hcBth.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTamd64.10.0...22621
+
+[Models.NTamd64.10.0...22621]
+%Device%=Profile,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[SourceDisksNames]
+1=%Provider%
+[SourceDisksFiles]
+L2hcBth.sys=1
+[DestinationDirs]
+DriverFiles=13
+[DriverFiles]
+L2hcBth.sys
+[Profile.NT]
+FeatureScore=FF
+CopyFiles=DriverFiles
+[Profile.NT.Services]
+AddService=L2hcBth,0x2,Service
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\L2hcBth.sys
+[Profile.NT.Wdf]
+KmdfService=L2hcBth,Framework
+[Framework]
+KmdfLibraryVersion=1.33
+[Profile.NT.HW]
+AddReg=Security
+[Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+[Strings]
+Provider="L2HC Windows"
+Device="L2HC Bluetooth Audio Sink Transport"

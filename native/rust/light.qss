@@ -1,0 +1,14 @@
+QWidget { color: #0d2243; font: 14px "Microsoft YaHei UI"; }
+QLabel#muted, QLabel#profile, QLabel#connection, QLabel#tagline { color: #425979; }
+QLabel#rate, QPushButton#open { color: #005dcc; }
+QFrame#divider { background: rgba(46,88,150,38); }
+QWidget#volume { background: rgba(255,255,255,88); border: 1px solid rgba(255,255,255,155); }
+QPushButton, QComboBox { background: rgba(255,255,255,95); border: 1px solid rgba(255,255,255,168); }
+QPushButton:hover, QPushButton#sound:hover, QComboBox:hover { background: rgba(255,255,255,190); }
+QPushButton:pressed, QPushButton#sound:pressed, QComboBox:on { background: rgba(177,208,255,150); }
+QPushButton:focus, QPushButton#sound:focus, QPushButton#primary:focus,
+QPushButton#connect:focus, QComboBox:focus { border-color: #0052c4; }
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#sound:disabled {
+    color: #425979; background: rgba(46,88,150,38); border-color: transparent;
+}
+QComboBox QListView { background: #f5faff; border: 1px solid rgba(46,88,150,38); }

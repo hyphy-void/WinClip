@@ -1,0 +1,62 @@
+#requires -Version 7.4
+param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft)
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
+$root=(Resolve-Path "$PSScriptRoot/../..").Path
+$out="$root\build\rust"
+$helper="$root\build\native\install\l2hc-install.exe"
+$previous=$env:L2HC_RC
+$oldPath=$env:Path
+$oldPlugins=$env:QT_PLUGIN_PATH
+$qt="$root\build\qt\6.10.2\msvc2022_64"
+Push-Location $PSScriptRoot
+try {
+    if (!(Test-Path "$qt\include\QtWidgets")) {
+        if ($Offline) {throw 'Qt 6.10.2 missing. Run without -Offline first.'}
+        if (!(Get-Command aqt -ErrorAction SilentlyContinue)) {scoop install aqtinstall}
+        Push-Location "$root\build"
+        try { aqt install-qt windows desktop 6.10.2 win64_msvc2022_64 -O qt --archives qtbase }
+        finally {Pop-Location}
+    }
+    $env:Path="$qt\bin;$oldPath"
+    $env:QT_PLUGIN_PATH="$qt\plugins"
+    $sdk=(Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+    $env:L2HC_RC=(Get-Item "$sdk\bin\10.0.26100.0\x64\rc.exe").FullName
+    $flags=@('--locked','--release')
+    if ($Offline) {$flags+='--offline'}
+    if ($ExperimentalFft) {
+        $flags+=@('--features','fft-mdct')
+        $out=Join-Path $out 'experimental-fft'
+        $PlayerOnly=$true
+        Write-Warning 'FFT can change encoded bits. Building a separate test player only.'
+    }
+    cargo test @flags
+    cargo build @flags --target-dir "$PSScriptRoot\target"
+    if (!$PlayerOnly) {
+        & "$root\native\install\build.ps1"
+    }
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    Copy-Item -LiteralPath "$PSScriptRoot\target\release\l2hc.exe" -Destination "$out\WinClip.exe"
+    foreach ($name in 'Core','Gui','Widgets') {
+        Copy-Item -LiteralPath "$qt\bin\Qt6$name.dll" -Destination $out
+    }
+    Copy-Item -LiteralPath "$root\native\desktop\winclip.ico" -Destination $out
+    foreach ($plugin in 'platforms\qwindows.dll','imageformats\qico.dll','styles\qmodernwindowsstyle.dll') {
+        New-Item -ItemType Directory -Force -Path (Split-Path "$out\$plugin") | Out-Null
+        Copy-Item -LiteralPath "$qt\plugins\$plugin" -Destination "$out\$plugin"
+    }
+    New-Item -ItemType Directory -Force -Path "$out\qt-notices" | Out-Null
+    Copy-Item "$PSScriptRoot\qt-notices\*.txt" -Destination "$out\qt-notices"
+    Copy-Item "$qt\sbom\qtbase-6.10.2.cdx.json" -Destination "$out\qt-notices"
+    if (!$PlayerOnly) {
+        & $helper check
+        Set-Location "$root\native\desktop"
+        makensis /V2 "/DROOT=$root" "/DOUTFILE=$out\WinClip-Setup.exe" "/DHELPER=$helper" "/DRUST_TRAY=$out\WinClip.exe" setup.nsi
+    }
+    Get-ChildItem "$out\*.exe" | Select-Object FullName,Length
+} finally {
+    $env:L2HC_RC=$previous
+    $env:Path=$oldPath
+    $env:QT_PLUGIN_PATH=$oldPlugins
+    Pop-Location
+}

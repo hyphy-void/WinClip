@@ -1,0 +1,7 @@
+L2HC uses the unmodified Qt 6.10.2 shared libraries and plugins from Qt Base.
+Copyright The Qt Company Ltd. and respective contributors.
+Qt is dynamically linked under the GNU Lesser General Public License v3.
+The included LGPL and GPL texts are in this directory.
+Corresponding source: https://download.qt.io/archive/qt/6.10/6.10.2/submodules/qtbase-everywhere-src-6.10.2.tar.xz
+Qt source tree and third-party notices: https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.10.2
+The application can use replacement, ABI-compatible Qt shared libraries.

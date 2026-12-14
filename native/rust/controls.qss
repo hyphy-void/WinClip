@@ -1,0 +1,38 @@
+QLabel#title { font: 700 30px "Segoe UI"; }
+QLabel#brand { font: 700 20px "Segoe UI"; }
+QLabel#tagline { font-size: 12px; }
+QLabel#number { font: 600 20px "Segoe UI"; }
+QLabel#rate { font: 600 32px "Segoe UI"; }
+QLabel#muted, QLabel#connection { font-size: 13px; }
+QLabel#profile { font-size: 14px; }
+QLabel#heading { font-size: 17px; font-weight: 600; }
+QLabel#device { font: 700 19px "Segoe UI"; }
+QLabel#power { font: 600 14px "Segoe UI"; }
+QLabel#level { font: 600 15px "Segoe UI"; }
+QFrame#divider { min-height: 1px; max-height: 1px; border: none; }
+QPushButton, QComboBox { border-radius: 19px; padding: 8px 16px; min-height: 20px; }
+QPushButton#flat, QPushButton#primary, QPushButton#connect { font-weight: 600; }
+QPushButton#primary, QPushButton#connect {
+    color: white; padding: 8px 19px;
+    border: 1px solid rgba(255,255,255,86);
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #1674ed,stop:1 #0962d9);
+}
+QPushButton#primary:hover, QPushButton#connect:hover { background: #0976ff; }
+QPushButton#primary:pressed, QPushButton#connect:pressed { background: #004bba; }
+QComboBox { padding-right: 34px; border-radius: 14px; }
+QComboBox::drop-down { width: 0; border: none; background: transparent; }
+QComboBox::down-arrow { image: none; width: 0; height: 0; }
+QComboBox QListView { border-radius: 14px; padding: 5px; outline: none; }
+QWidget#volume { border-radius: 21px; }
+QPushButton#sound { min-height: 32px; max-height: 32px; min-width: 32px; max-width: 32px; padding: 0; background: transparent; border-radius: 17px; border: 1px solid transparent; }
+QPushButton#toggle, QPushButton#open { font-size: 13px; padding: 5px 9px; border-radius: 16px; }
+QPushButton#open { font-weight: 600; }
+QSlider:horizontal { background: transparent; }
+QSlider::groove:horizontal { height: 8px; border-radius: 4px; }
+QSlider::handle:horizontal { width: 30px; margin: -6px 0; background: transparent; }
+QCheckBox { spacing: 10px; }
+QCheckBox::indicator { width: 38px; height: 24px; background: transparent; }
+QFrame#trayMenu QPushButton[menuRow="true"] {
+    min-height: 36px; max-height: 36px; padding: 0; border: none; background: transparent;
+}
+QFrame#trayMenu QPushButton#menuDevice { min-height: 56px; max-height: 56px; }

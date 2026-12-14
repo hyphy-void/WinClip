@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>WinClip</title>
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#35639d"/>
+      <stop offset=".45" stop-color="#162452"/>
+      <stop offset="1" stop-color="#401a7b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".2" y2="1">
+      <stop stop-color="#b7edff"/>
+      <stop offset=".55" stop-color="#475393"/>
+      <stop offset="1" stop-color="#9572ff"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2=".25">
+      <stop stop-color="#4cf0ce"/>
+      <stop offset=".46" stop-color="#c8fffa"/>
+      <stop offset=".70" stop-color="#f4efff"/>
+      <stop offset="1" stop-color="#b5a3ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="34" fill="url(#base)" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M5 54V38Q5 5 38 5H90Q116 5 121 28C83 20 49 29 5 54Z" fill="#fff" opacity=".07"/>
+  <path d="M22 39L36 86C39 96 46 96 50 86L60 58Q64 47 68 58L78 86C82 96 89 96 92 86L100 60"
+        fill="none" stroke="url(#wave)" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="107" cy="36" r="8.5" fill="#63ffe1"/>
+</svg>
