@@ -480,6 +480,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     unsafe {
         match msg {
             WM_CLOSE => dashboard::quit(),
+            WM_TIMER if wp == 2 => update::check(false),
             WM_TIMER | REFRESH => {
                 dashboard::tick();
                 let text = wide(&format!(
@@ -673,6 +674,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ensure!(!hwnd.is_null() && icon(hwnd, NIM_ADD), "tray icon");
         TRAY.store(hwnd, SeqCst);
         SetTimer(hwnd, 1, 500, None);
+        SetTimer(hwnd, 2, 3600000, None);
         update::check(false);
         let bluetooth = thread::spawn(radio::monitor);
         let worker = thread::spawn(|| {
@@ -693,6 +695,7 @@ pub fn run(args: &[String]) -> Result<()> {
         STOP.store(true, SeqCst);
         TRAY.store(null_mut(), SeqCst);
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
         icon(hwnd, NIM_DELETE);
         worker.join().unwrap();
         let _ = bluetooth.join();

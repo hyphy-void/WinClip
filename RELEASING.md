@@ -23,10 +23,10 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 1. 更新 CHANGELOG.md 和版本。检查工作区，确认没有录音、配对资料、日志或本机配置。提交到 main 后等待 Windows 工作流成功。
 2. 在同一提交执行 `$tag = "v$(& native/version.ps1)"`，再执行 `git tag -a $tag -m "WinClip $tag"` 和 `git push origin $tag`。普通分支、PR 和手动运行只有读权限。版本不符的标签会失败。
 3. 标签流水线在 Windows 上重新构建和测试，再由独立的发布作业校验制品、上传草稿和公开 Release。检查 GitHub 最新版、安装包及摘要。不要覆盖已发布的标签。若上传中断，检查未发布的草稿并清理该草稿后重试。
-4. 在新版本成为 latest 后，用上一个公开安装包执行以下命令。它调用旧版程序中的 GitHub 更新器，并检查新程序、驱动文件、保留文件及同版本再次检查。仅适用于仍是最新版本的目标。
+4. 公开后 verify-release 作业会在另一台 Windows 主机上下载并核验新包，自动查找上一个稳定版本，调用其 GitHub 更新器，再检查新程序、驱动文件、保留文件及同版本再次检查。该作业失败不会撤销已经公开的版本。下面的复现命令仅适用于仍是最新版本的目标。
 
 ```powershell
-& tests/install.ps1 -Installer .\previous\WinClip-Setup.exe -Expected 0.1.0 -UpgradeTo 0.1.1
+& tests/release.ps1 -Version 0.1.0 -UpgradeTo 0.1.1
 ```
 
 ## 硬件验收

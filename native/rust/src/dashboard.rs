@@ -136,6 +136,7 @@ const UNINSTALL: i32 = 13;
 const UPDATE: i32 = 14;
 const SETTINGS: i32 = 15;
 const QUIT: i32 = 16;
+const AUTO_UPDATE: i32 = 17;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -385,6 +386,7 @@ struct Dashboard {
     apply: Widget,
     appearance: Widget,
     login: Widget,
+    updates: Widget,
     output: Widget,
     device_note: Widget,
     quick_power: [Widget; 2],
@@ -468,7 +470,11 @@ impl Dashboard {
         row.space(0);
         let appearance = row.add(widget(8, "", "外观", THEME), 0, 0);
         appearance.options("跟随系统|浅色|深色", tray::THEME.load(SeqCst) as i32);
-        let login = panel.add(widget(9, "", "登录 Windows 后在后台启动", LOGIN), 0, 0);
+        let row = panel.row();
+        let login = row.add(widget(9, "", "登录 Windows 后在后台启动", LOGIN), 0, 0);
+        row.space(0);
+        let updates = row.add(widget(9, "", "自动检查更新", AUTO_UPDATE), 0, 0);
+        updates.set("checked", update::enabled() as i32);
         let panel = page.card("panel", 0);
         let header = panel.row();
         header.label("设备与驱动", "heading");
@@ -527,6 +533,7 @@ impl Dashboard {
             apply,
             appearance,
             login,
+            updates,
             output,
             device_note,
             quick_power,
@@ -841,6 +848,11 @@ impl Dashboard {
             LOG => tray::open(&home().join("rust.log").to_string_lossy())?,
             UNINSTALL => tray::open_uninstaller()?,
             UPDATE => update::check(true),
+            AUTO_UPDATE => {
+                let result = update::set_enabled(value != 0);
+                self.updates.set("checked", update::enabled() as i32);
+                result?;
+            }
             SETTINGS => {
                 self.show(false);
                 self.page(true);

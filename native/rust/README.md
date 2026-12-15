@@ -58,6 +58,8 @@ Windows 任务 `L2HC-AudioRepair-v1` 只按需调用系统 PnPUtil 重启 L2HC �
 
 ## 复现构建
 
+首次打包需要 Python 3、curl 和联网下载 Qt Base 对应源码，以生成第三方声明。此后可使用离线构建。完整步骤见[构建与发布](../../RELEASING.md)。
+
 从仓库根目录运行。需要 PowerShell 7.4+、Rust stable x64 MSVC、VS C++ 工具、Windows SDK 10.0.26100.0。首次构建通过 Scoop 的 aqtinstall 准备 Qt 6.10.2 MSVC 组件，下载到 build/qt。完整打包还需 NSIS 和已通过校验的驱动及安装助手。首次准备驱动见 [native](../README.md)。
 
 ```powershell

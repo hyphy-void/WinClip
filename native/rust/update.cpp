@@ -114,6 +114,7 @@ void install(const Asset &asset, const QString &portable) {
 }
 
 extern "C" int check_update(bool manual, const wchar_t *destination) noexcept {
+    bool confirmed = false;
     try {
         const auto portable = destination ? QString::fromWCharArray(destination) : QString();
         const auto json = get(L"api.github.com", "/repos/hyphy-void/WinClip/releases/latest", 1024 * 1024);
@@ -129,10 +130,11 @@ extern "C" int check_update(bool manual, const wchar_t *destination) noexcept {
             if (MessageBoxW(nullptr, question.c_str(), L"WinClip", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
                 return 0;
         }
+        confirmed = true;
         install(asset, portable);
         return 1;
     } catch (...) {
-        return -1;
+        return confirmed ? -2 : -1;
     }
 }
 

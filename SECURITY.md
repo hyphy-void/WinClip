@@ -24,7 +24,7 @@
 
 %LOCALAPPDATA%\L2HC 保存偏好、恢复标记和 rust.log / rust.old。驱动助手在受保护目录保存配置、session.log 和可能的 output-error.log。日志可能含设备标识、连接时间、进程号和错误详情。分享前请脱敏。默认卸载保留个人设置和日志，彻底卸载也会保留蓝牙配对及开发备份。旧版 WinUSB 的配对同步机制见 [README](README.md)。
 
-启动托盘时自动检查更新，成功检查后 24 小时内不再自动查询。创建空文件 %LOCALAPPDATA%\L2HC\disable-updates 可关闭自动查询。手动入口在「音质与设置」。请求发送到 [GitHub Releases](https://github.com/hyphy-void/WinClip/releases)，服务端可见 IP 和通用客户端标识，不发送耳机地址、音频或日志。经确认后下载并验证稳定版安装器，仍需完成安装向导和必要的 UAC。显式便携版命令 --update-portable 表示同意更新该副本，不安装驱动。下载的安装器可能留在用户临时目录 WinClip-*。
+启动托盘时和运行期间每小时判断是否需要查询，成功检查后 24 小时内不再自动查询。在「音质与设置」关闭「自动检查更新」或创建空文件 %LOCALAPPDATA%\L2HC\disable-updates 可关闭自动查询。手动入口在「音质与设置」。请求发送到 [GitHub Releases](https://github.com/hyphy-void/WinClip/releases)，服务端可见 IP 和通用客户端标识，不发送耳机地址、音频或日志。经确认后下载并验证稳定版安装器，仍需完成安装向导和必要的 UAC。显式便携版命令 --update-portable 表示同意更新该副本，不安装驱动。下载的安装器可能留在用户临时目录 WinClip-*。
 
 更新只接受固定仓库的更高三段版本，校验资产地址、体积和 [GitHub API 提供的 SHA-256](https://docs.github.com/rest/releases/assets)。哈希与文件来自同一信任域，无法抵御发布账户或构建环境同时失陷。如有疑虑，请取消安装并核对源码。
 

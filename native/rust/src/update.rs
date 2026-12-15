@@ -14,6 +14,23 @@ fn validates_release_and_rejects_tampering() {
 
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
+pub fn enabled() -> bool {
+    !home().join("disable-updates").try_exists().unwrap_or(true)
+}
+
+pub fn set_enabled(value: bool) -> Result<()> {
+    let marker = home().join("disable-updates");
+    if value {
+        if marker.try_exists()? {
+            std::fs::remove_file(marker)?;
+        }
+    } else {
+        std::fs::create_dir_all(home())?;
+        std::fs::File::create_new(marker)?;
+    }
+    Ok(())
+}
+
 pub fn check(manual: bool) {
     if CHECKING.swap(true, SeqCst) {
         if manual {
@@ -27,11 +44,11 @@ pub fn check(manual: bool) {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(86400)));
-        if manual || (!recent && !home().join("disable-updates").exists()) {
+        if manual || (!recent && enabled()) {
             let result = unsafe { check_update(manual, std::ptr::null()) };
             if result < 0 {
                 write_log("GitHub update check, download or verification failed");
-                if manual {
+                if manual || result == -2 {
                     tray::warning("无法获取或验证 GitHub 更新，请检查网络后重试。");
                 }
             } else {

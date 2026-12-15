@@ -96,3 +96,30 @@ jobs:
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "WinClip $GITHUB_REF_NAME" --notes-file ../notes.md ./*
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+
+  verify-release:
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the public installer and update from the previous release
+        run: |
+          $version = & native/version.ps1
+          $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases"
+          foreach ($attempt in 1..18) {
+            $latest = Invoke-RestMethod "$api/latest"
+            if ($latest.tag_name -ceq "v$version") {break}
+            Start-Sleep -Seconds 5
+          }
+          if ($latest.tag_name -cne "v$version") {throw 'Public latest release did not update'}
+          & tests/release.ps1 -Version $version
+          $previous = (Invoke-RestMethod $api) | Where-Object {
+            !$_.draft -and !$_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' -and
+            [version]$_.tag_name.Substring(1) -lt [version]$version
+          } | Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 1
+          if ($previous) {
+            & tests/release.ps1 -Version $previous.tag_name.Substring(1) -UpgradeTo $version
+          }
