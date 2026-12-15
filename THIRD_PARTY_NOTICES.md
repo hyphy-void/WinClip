@@ -6,7 +6,7 @@
 
 | 组件 | 来源与分发说明 |
 | --- | --- |
-| C 编码器、查找表与基础测试 | [L2HC-native-linux d702e2d](https://github.com/darakcheeff/L2HC-native-linux/tree/d702e2d44f1222b58598d144e8547721de54b83d)，MIT。Windows 移植和优化见 README，编码器静态链接。 |
+| C 编码器、查找表与基础测试 | [L2HC-native-linux d702e2d](https://github.com/darakcheeff/L2HC-native-linux/tree/d702e2d44f1222b58598d144e8547721de54b83d)，MIT。Windows 移植和优化见[独立 C 编码器](docs/tools.md#独立-c-编码器)和[桌面版说明](native/rust/README.md)，编码器静态链接。 |
 | 虚拟音频驱动 | [Microsoft Windows-driver-samples / SysVAD bc62075](https://github.com/microsoft/Windows-driver-samples/tree/bc620750290b6bd463a8168ade5e54255ab9cac7/audio/sysvad)，Copyright (c) 2015 Microsoft。SysVAD 及其衍生部分适用 [MS-PL](native/audio/SysVAD-LICENSE.txt)。构建时调整耳机拓扑、去除旁路分支，用空实现替代录音写入。安装目录附 SysVAD-LICENSE.txt。 |
 | Qt Base 6.10.2 | 动态链接未修改的 Core、Gui、Widgets、qwindows、qico、qmodernwindowsstyle。按 LGPLv3 分发。允许替换兼容库、修改 Qt 以及为调试这些修改进行逆向工程。见 [Qt 说明](native/rust/qt-notices/Qt.txt)、[LGPL](native/rust/qt-notices/LGPL-3.0-only.txt) 和 [GPL](native/rust/qt-notices/GPL-3.0-only.txt)。安装目录 qt-notices 内含第三方文本和 CycloneDX 清单。对应的 [Qt Base 源码](https://download.qt.io/archive/qt/6.10/6.10.2/submodules/qtbase-everywhere-src-6.10.2.tar.xz) 也随 Release 提供。 |
 | Rust crate | [Cargo.lock](native/rust/Cargo.lock) 锁定 anyhow、windows、windows-sys、cc 及传递依赖。对双许可选择 MIT，unicode-ident 同时适用 Unicode-3.0。安装目录 Rust-LICENSES.txt 由锁定的 crate 原文生成，含版本和构建依赖。 |
