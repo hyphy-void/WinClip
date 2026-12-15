@@ -10,7 +10,11 @@ WinClip 将 Windows 系统音频编码为 L2HC，并通过蓝牙发送到已配�
 
 [桌面版构建与使用说明](native/rust/README.md) · [开发驱动与卸载恢复](native/install/README.md) · [图标源文件](native/desktop/winclip.svg)
 
-当前桌面版安装包 `WinClip-Setup.exe` 包含未签名的开发驱动。安装前请阅读驱动说明。
+[下载最新桌面版](https://github.com/hyphy-void/WinClip/releases/latest) · [安全、音频隐私与恢复](SECURITY.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [版本记录](CHANGELOG.md) · [构建与发布](RELEASING.md)
+
+Windows 11 x64 需要 [Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。请下载 `WinClip-Setup.exe` 并对照 `SHA256SUMS.txt` 核验。**安装器和开发驱动尚未签名，建议仅在测试机上使用。** 安装前请阅读安全说明。
+
+托盘启动时会检查 GitHub 正式版，成功检查后 24 小时内不再自动查询。也可在「音质与设置 → 设备与驱动 → 检查更新」手动检查。确认后自动下载并校验，打开安装向导后选择原来的耳机并确认管理员授权。
 
 > [Rust 原生桌面版](native/rust/README.md) 使用 Rust 采集、协商、发送和管理托盘，静态链接 C 编码器。运行时无需 Python。原有 Python 版保留，可作为对照和回退。
 

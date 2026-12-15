@@ -138,13 +138,27 @@ pub(crate) fn monitor() -> Result<()> {
     let en = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let mut state = Recovery::default();
     let mut failed = false;
+    let mut next_identity = Instant::now();
+    let mut identity_failed = false;
     loop {
         std::thread::sleep(Duration::from_millis(400));
         if crate::STOP.load(SeqCst) {
             break;
         }
+        // Windows can republish the virtual speakers with factory properties
+        // while offline, or before a Bluetooth handshake that never succeeds.
+        if Instant::now() >= next_identity {
+            let result = sync_identity();
+            if let Err(e) = &result
+                && !identity_failed
+            {
+                crate::write_log(&format!("endpoint metadata: {e:#}"));
+            }
+            identity_failed = result.is_err();
+            next_identity = Instant::now() + Duration::from_secs(2);
+        }
         let streaming = crate::STREAMING.load(SeqCst);
-        if crate::PAUSE.load(SeqCst) || (!streaming && state.pending.is_none()) {
+        if crate::paused() || (!streaming && state.pending.is_none()) {
             state = Recovery::default();
             continue;
         }
@@ -173,6 +187,47 @@ pub(crate) fn monitor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "syncs the real L2HC endpoint name without opening a playback session"]
+    fn disconnected_endpoint_metadata() -> Result<()> {
+        let _guard = crate::SUPERVISOR_TEST.lock().unwrap();
+        *crate::connection() = crate::Connection::new();
+        let _com = Com::new()?;
+        let (en, _) = endpoint()?;
+        let defaults = || {
+            [eConsole, eMultimedia, eCommunications].map(|role| unsafe {
+                en.GetDefaultAudioEndpoint(eRender, role)
+                    .ok()
+                    .and_then(|d| id(&d).ok())
+            })
+        };
+        let before = (defaults(), volume()?);
+        let expected = label(&crate::radio::name().expect("configured headset"));
+        OUTPUT.lock().unwrap().clear();
+        let worker = std::thread::spawn(monitor);
+        let start = Instant::now();
+        while !output_name().contains(&expected) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        crate::STOP.store(true, SeqCst);
+        let result = worker.join().unwrap();
+        crate::STOP.store(false, SeqCst);
+        result?;
+        assert_eq!(before, (defaults(), volume()?));
+        assert!(crate::paused());
+        assert_eq!(crate::radio::peer(), (0, 0));
+        assert!(output_name().contains(&expected), "{}", output_name());
+        let props = unsafe { endpoint()?.1.OpenPropertyStore(STGM_READ)? };
+        assert_eq!(text(&unsafe { props.GetValue(&ADAPTER_NAME)? })?, expected);
+        let form = unsafe { props.GetValue(&PKEY_AudioEndpoint_FormFactor)? };
+        assert_eq!(unsafe { PropVariantToUInt32(&form)? }, Headphones.0 as u32);
+        assert_eq!(
+            text(&unsafe { props.GetValue(&PKEY_Device_DeviceDesc)? })?,
+            "耳机"
+        );
+        Ok(())
+    }
 
     // The settings level meter (PID 1) stays active throughout. The IME
     // starts a second capture stream and mutes the loopback before a retry.

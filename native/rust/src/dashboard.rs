@@ -43,7 +43,6 @@ unsafe extern "C" {
     fn qt_fixed_size(w: Ptr, width: i32, height: i32);
     fn qt_show(w: Ptr, mode: i32);
     fn qt_delete(w: Ptr);
-    fn qt_pick(items: *const c_char) -> i32;
     #[cfg(test)]
     fn qt_hidden(w: Ptr);
     #[cfg(test)]
@@ -133,10 +132,40 @@ const THEME: i32 = 9;
 const LOGIN: i32 = 10;
 const BT: i32 = 11;
 const LOG: i32 = 12;
-const DRIVER: i32 = 13;
-const AUTO_CONNECT: i32 = 14;
+const UNINSTALL: i32 = 13;
+const UPDATE: i32 = 14;
 const SETTINGS: i32 = 15;
 const QUIT: i32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Bluetooth,
+    Disconnect,
+    Cancel,
+    Busy,
+}
+fn playback_control(s: &Connection) -> (Control, &'static str) {
+    if s.disconnect.is_some() {
+        (Control::Busy, "正在断开…")
+    } else if s.online == Some(true) {
+        (Control::Disconnect, "断开耳机")
+    } else if s.dialing {
+        (Control::Cancel, "取消连接")
+    } else if s.busy {
+        (Control::Busy, "正在取消…")
+    } else {
+        (Control::Bluetooth, "连接耳机")
+    }
+}
+#[test]
+fn offline_button_connects_instead_of_opening_settings() {
+    let mut state = Connection::new();
+    state.observe(Some(false));
+    assert_eq!(playback_control(&state).1, "连接耳机");
+    state.observe(Some(true));
+    state.busy = true;
+    assert_eq!(playback_control(&state).1, "断开耳机");
+}
 struct Volume {
     holder: Widget,
     mute: Widget,
@@ -172,10 +201,8 @@ struct TrayMenu {
     window: Widget,
     device: Widget,
     volume: Volume,
-    repair: Widget,
-    auto_connect: Widget,
+    bluetooth: Widget,
     startup: Widget,
-    driver: Widget,
 }
 impl TrayMenu {
     fn new() -> Self {
@@ -185,49 +212,35 @@ impl TrayMenu {
         let device = row("menuDevice", "", OPEN);
         col.space(5);
         let volume = Volume::new(col, false);
-        let repair = row("repair", "", CONNECT);
+        let bluetooth = row("bluetooth", "", CONNECT);
         col.space(6);
         row("quality", "音质与设置", SETTINGS);
-        let auto_connect = row("autoConnect", "自动连接", AUTO_CONNECT);
         let startup = row("startup", "登录时启动", LOGIN);
         col.space(5);
         col.add(widget(1, "divider", "", 0), 0, 0);
         col.space(5);
         row("log", "打开日志", LOG);
-        let driver = row("driver", "", DRIVER);
-        row("quit", "退出 WinClip", QUIT);
+        row("quit", "退出服务", QUIT);
         Self {
             window,
             device,
             volume,
-            repair,
-            auto_connect,
+            bluetooth,
             startup,
-            driver,
         }
     }
     fn sync(&self, data: &Snapshot, status: &str, action: &str) {
-        self.device.text(&status.replace("   ·   ", "  ·  "));
         self.device
-            .set("connected", (data.streaming && !PAUSE.load(SeqCst)) as i32);
+            .text(&status.replace("L2HC 已启用   ·   ", "L2HC · "));
+        self.device
+            .set("connected", (data.streaming && !paused()) as i32);
         self.volume.sync(data.volume);
         self.volume
             .holder
             .set("visible", data.volume.is_some() as i32);
-        self.repair.text(action);
-        self.repair.set(
-            "visible",
-            matches!(data.action, Action::Enable | Action::Configure) as i32,
-        );
-        self.auto_connect
-            .set("checked", (!PAUSE.load(SeqCst)) as i32);
+        self.bluetooth.text(action);
+        self.bluetooth.enable(connection().disconnect.is_none());
         self.startup.set("checked", data.login as i32);
-        self.driver.text(if data.installed {
-            "恢复原厂驱动…"
-        } else {
-            "安装 L2HC 驱动…"
-        });
-        self.driver.set("visible", data.tool as i32);
     }
 }
 #[derive(Default)]
@@ -359,6 +372,7 @@ struct Dashboard {
     profile: Widget,
     connect: Widget,
     action: Cell<Action>,
+    control: Cell<Control>,
     volume: Volume,
     session_hint: Widget,
     monitor: Widget,
@@ -373,7 +387,6 @@ struct Dashboard {
     login: Widget,
     output: Widget,
     device_note: Widget,
-    driver: Widget,
     quick_power: [Widget; 2],
     quick_state: Widget,
     quick_volume: Volume,
@@ -408,7 +421,9 @@ impl Dashboard {
         info.space(0);
         let profile = left.label("", "profile");
         left.space(4);
-        let connect = left.add(widget(3, "connect", "", CONNECT), 0, -1);
+        let controls = left.nested(false, 8, 0);
+        let connect = controls.button("", "connect", CONNECT);
+        controls.space(0);
         row.add(widget(5, "", "", 0), 0, 0);
         let volume = Volume::new(hero, true);
         let monitor = page.add(widget(19, "monitor", "", 0), 1, 0);
@@ -455,14 +470,19 @@ impl Dashboard {
         appearance.options("跟随系统|浅色|深色", tray::THEME.load(SeqCst) as i32);
         let login = panel.add(widget(9, "", "登录 Windows 后在后台启动", LOGIN), 0, 0);
         let panel = page.card("panel", 0);
-        panel.label("设备与驱动", "heading");
+        let header = panel.row();
+        header.label("设备与驱动", "heading");
+        header.space(0);
+        header.label(concat!("v", env!("CARGO_PKG_VERSION")), "muted");
+        header.button("检查更新", "", UPDATE);
         let output = panel.label("", "muted");
         let device_note = panel.add(widget(14, "muted", "", 0), 0, 0);
         let row = panel.row();
         row.button("蓝牙设置", "", BT);
         row.button("打开日志", "", LOG);
         row.space(0);
-        let driver = row.button("", "", DRIVER);
+        row.button("退出服务", "", QUIT);
+        row.button("卸载 WinClip", "uninstall", UNINSTALL);
         page.space(0);
         let col = quick.layout(true, 13, [15, 15, 15, 12]);
         let row = col.row();
@@ -494,6 +514,7 @@ impl Dashboard {
             profile,
             connect,
             action: Cell::new(Action::Configure),
+            control: Cell::new(Control::Busy),
             volume,
             session_hint,
             monitor,
@@ -508,7 +529,6 @@ impl Dashboard {
             login,
             output,
             device_note,
-            driver,
             quick_power,
             quick_state,
             quick_volume,
@@ -590,12 +610,16 @@ impl Dashboard {
     fn render(&self, data: &Snapshot) {
         self.theme();
         self.action.set(data.action);
-        let paused = PAUSE.load(SeqCst);
+        let paused = paused();
+        // A late click on Cancel must not start a fresh stream.
+        let (control, label) = playback_control(&connection());
+        self.control.set(control);
         let s = match data.action {
-            Action::Connecting if paused => "已断开",
+            Action::Connecting if paused => &data.status,
             Action::Connecting if audio::repair::stalled() => "暂未连接，请检查音质与设置",
-            Action::Connecting => "正在连接…",
+            Action::Connecting => "正在准备音频输出…",
             Action::Enable => "L2HC 音频输出已禁用",
+            Action::Configure if !data.installed => "未启用 L2HC 驱动",
             _ => &data.status,
         };
         self.state.text(s.split("   ·").next().unwrap_or(s));
@@ -634,12 +658,12 @@ impl Dashboard {
         let action = match data.action {
             Action::Enable => "打开声音设置",
             Action::Configure => "配置设备",
-            _ if paused => "自动连接",
-            _ => "取消自动连接",
+            _ => label,
         };
         self.menu.sync(data, compact_status, action);
         for b in [self.connect, self.quick_connect] {
             b.text(action);
+            b.enable(!ready || control != Control::Busy);
         }
         self.volume.sync(data.volume);
         self.quick_volume.sync(data.volume);
@@ -652,23 +676,15 @@ impl Dashboard {
             } else {
                 self.output.text("L2HC 虚拟耳机未就绪");
             }
-            self.driver.text(if data.installed {
-                "恢复原厂驱动…"
-            } else {
-                "安装驱动…"
-            });
-            self.driver.enable(data.tool);
             self.device_note.text(
-                if data.action == Action::Connecting && audio::repair::stalled() && !paused {
+                if data.action == Action::Connecting && audio::repair::stalled() {
                     "请检查 Windows 声音设置。若找不到耳机输出，请重新运行 WinClip 安装程序。"
                 } else if data.action == Action::Enable {
                     "请在 Windows 声音设置中启用 L2HC 播放输出。"
-                } else if !data.tool {
-                    "当前是独立托盘程序。请使用完整安装包配置设备。"
                 } else if data.installed {
-                    "恢复后会移除虚拟耳机，FreeClip 2 将使用 Windows 蓝牙音频。"
+                    "耳机连接后自动启用 L2HC。退出服务后恢复 Windows 原厂驱动。"
                 } else {
-                    "先在 Windows 配对 FreeClip 2，再选择耳机并安装驱动。"
+                    "请在 Windows 中配对 FreeClip 2，再运行安装程序。"
                 },
             );
             self.login.set("checked", data.login as i32);
@@ -726,7 +742,7 @@ impl Dashboard {
         self.sync();
     }
     fn sync(&self) {
-        let paused = PAUSE.load(SeqCst);
+        let paused = paused();
         let streaming = STREAMING.load(SeqCst) && !paused;
         let peer = if paused { (0, 0) } else { radio::peer() };
         // The Windows hands-free node can keep its last value even in the case.
@@ -749,7 +765,6 @@ impl Dashboard {
             action: audio::repair::action(installed, volume.is_some()),
             volume,
             installed,
-            tool: tray::helper().is_file(),
             login: tray::login(None).unwrap_or(false),
             power,
             streaming,
@@ -780,9 +795,17 @@ impl Dashboard {
                         self.show(false);
                         self.page(true)
                     }
-                    Action::Toggle | Action::Connecting => {
-                        PAUSE.fetch_xor(true, SeqCst);
-                    }
+                    Action::Toggle | Action::Connecting => match self.control.get() {
+                        Control::Bluetooth => connection().request(true),
+                        Control::Disconnect => radio::request_disconnect()?,
+                        Control::Cancel => {
+                            let mut state = connection();
+                            if state.dialing {
+                                state.request(false);
+                            }
+                        }
+                        Control::Busy => {}
+                    },
                 }
             }
             MUTE => audio::toggle_mute()?,
@@ -816,8 +839,8 @@ impl Dashboard {
             }
             BT => tray::open("ms-settings:bluetooth")?,
             LOG => tray::open(&home().join("rust.log").to_string_lossy())?,
-            DRIVER => tray::driver_action(radio::device().is_ok())?,
-            AUTO_CONNECT => PAUSE.store(value == 0, SeqCst),
+            UNINSTALL => tray::open_uninstaller()?,
+            UPDATE => update::check(true),
             SETTINGS => {
                 self.show(false);
                 self.page(true);
@@ -869,7 +892,6 @@ struct Snapshot {
     power: Option<u8>,
     volume: Option<(i32, bool)>,
     installed: bool,
-    tool: bool,
     login: bool,
 }
 pub fn profile() -> String {
@@ -883,8 +905,27 @@ pub fn profile() -> String {
     format!("{rate} kHz   /   24 bit   ·   {detail}")
 }
 pub fn status() -> String {
-    if PAUSE.load(SeqCst) {
-        return "已断开".into();
+    {
+        let state = connection();
+        if state.disconnect.is_some() {
+            return "正在断开蓝牙…".into();
+        }
+        if !state.requested {
+            return if state.busy {
+                "正在取消连接…"
+            } else if state.online == Some(false) && state.idle == Idle::Failed {
+                "连接失败，请重试"
+            } else if state.online == Some(false) {
+                "等待耳机连接"
+            } else {
+                match state.idle {
+                    Idle::Failed => "L2HC 启动失败",
+                    Idle::Waiting if state.online == Some(true) => "蓝牙已连接",
+                    Idle::Waiting => "等待耳机连接",
+                }
+            }
+            .into();
+        }
     }
     if STREAMING.load(SeqCst)
         && let Some(v) = HISTORY.lock().unwrap().last()
@@ -892,8 +933,11 @@ pub fn status() -> String {
         return if v.stamp.elapsed().as_secs() >= 3 {
             "等待音频流恢复".into()
         } else {
-            format!("已连接   ·   {} kbps", v.rate)
+            format!("L2HC 已启用   ·   {} kbps", v.rate)
         };
+    }
+    if connection().dialing {
+        return "正在连接耳机…".into();
     }
     let s = STATUS.lock().unwrap();
     if s.contains("interfaces: 0") {
@@ -903,7 +947,7 @@ pub fn status() -> String {
     } else if s.starts_with("播放失败") {
         "启动失败，请查看日志"
     } else {
-        "正在连接…"
+        "正在启动 L2HC…"
     }
     .into()
 }
@@ -965,9 +1009,6 @@ pub fn shutdown() {
     });
     unsafe { qt_destroy() }
 }
-pub fn pick(items: &str) -> i32 {
-    unsafe { qt_pick(c(items).as_ptr()) }
-}
 
 // Run independently of the installed tray. Exercise real Qt widgets using
 // deterministic data, with no capture, driver, or preference changes.
@@ -1012,12 +1053,13 @@ fn render_dashboard() {
         streaming: true,
         volume: Some((56, false)),
         installed: true,
-        tool: true,
         login: false,
         power: Some(80),
-        status: "已连接   ·   960 kbps".into(),
+        status: "L2HC 已启用   ·   960 kbps".into(),
     };
     for (index, theme) in [(1, "light"), (2, "dark")] {
+        connection().observe(Some(true));
+        assert!(connection().requested);
         d.appearance.set("currentIndex", index);
         for (page, w) in [("home", d.main), ("settings", d.main), ("quick", d.quick)] {
             if page == "quick" {
@@ -1066,19 +1108,10 @@ fn render_dashboard() {
         assert!(unsafe { qt_test_glass(menu) });
         assert_eq!(d.menu.volume.bar.get("value"), 56);
         assert!(d.menu.volume.value.is_none());
-        assert_eq!(d.menu.auto_connect.get("checked"), 1);
+        assert!(d.control.get() == Control::Disconnect);
         assert_eq!(d.menu.startup.get("checked"), 0);
-        assert_eq!(d.menu.driver.get("visible"), 1);
-        assert_eq!(d.menu.repair.get("visible"), 0);
+        assert_eq!(d.menu.bluetooth.get("visible"), 1);
         assert!(unsafe { qt_test_menu(menu) });
-        model.tool = false;
-        d.render(&model);
-        unsafe { qt_show(menu, 2) }
-        capture_menu("menu-portable");
-        assert_eq!(d.menu.driver.get("visible"), 0);
-        model.tool = true;
-        d.render(&model);
-        unsafe { qt_show(menu, 2) }
         d.page(false);
         let mode = MODE.swap(960, SeqCst);
         let warming = Snapshot {
@@ -1094,7 +1127,7 @@ fn render_dashboard() {
                     ..s.clone()
                 })
                 .collect(),
-            status: "已连接   ·   640 kbps".into(),
+            status: "L2HC 已启用   ·   640 kbps".into(),
             ..model
         };
         d.render(&warming);
@@ -1117,12 +1150,12 @@ fn render_dashboard() {
         }
         let file = format!("../../build/rust-{theme}-empty-battery.png");
         assert!(unsafe { qt_capture(d.main.0, c(&file).as_ptr()) });
-        PAUSE.store(true, SeqCst);
+        connection().observe(Some(false));
         model.power = Some(10);
         model.volume = Some((56, true));
         model.streaming = false;
         model.status = status();
-        assert_eq!(model.status, "已断开");
+        assert_eq!(model.status, "等待耳机连接");
         d.render(&model);
         for part in d.battery.into_iter().chain(d.quick_power) {
             assert_eq!(part.get("visible"), 0);
@@ -1134,12 +1167,12 @@ fn render_dashboard() {
         capture_menu("menu-muted");
         assert_eq!(d.menu.volume.bar.get("muted"), 1);
         assert_eq!(d.menu.volume.bar.get("value"), 56);
-        assert_eq!(d.menu.auto_connect.get("checked"), 0);
-        let file = format!("../../build/rust-{theme}-paused.png");
+        let file = format!("../../build/rust-{theme}-waiting.png");
         assert!(unsafe { qt_capture(d.quick.0, c(&file).as_ptr()) });
         let file = format!("../../build/rust-{theme}-previous.png");
         assert!(unsafe { qt_capture(d.main.0, c(&file).as_ptr()) });
         assert!(unsafe { qt_test_monitor(d.monitor.0, false) });
+        connection().observe(Some(false));
         let disconnected = Snapshot {
             history: Vec::new(),
             power: None,
@@ -1148,9 +1181,18 @@ fn render_dashboard() {
             ..model
         };
         d.render(&disconnected);
+        assert!(d.control.get() == Control::Bluetooth);
+        assert_eq!(d.menu.bluetooth.get("visible"), 1);
         let file = format!("../../build/rust-{theme}-disconnected.png");
         assert!(unsafe { qt_capture(d.main.0, c(&file).as_ptr()) });
         assert!(unsafe { qt_test_monitor(d.monitor.0, false) });
+        d.event(CONNECT, 0).unwrap();
+        assert!(connection().dialing);
+        d.render(&disconnected);
+        assert!(d.control.get() == Control::Cancel);
+        d.event(CONNECT, 0).unwrap();
+        assert!(!connection().dialing);
+        assert!(paused());
         let offline = Snapshot {
             volume: None,
             installed: false,
@@ -1169,10 +1211,10 @@ fn render_dashboard() {
         for volume in [&d.volume, &d.quick_volume] {
             assert_eq!(volume.holder.get("enabled"), 0);
         }
-        PAUSE.store(false, SeqCst);
+        connection().observe(Some(true));
+        connection().request(true);
         let missing = Snapshot {
             installed: true,
-            tool: false,
             action: Action::Connecting,
             ..offline
         };
@@ -1181,24 +1223,18 @@ fn render_dashboard() {
         assert_eq!(d.action.get(), Action::Connecting);
         unsafe { qt_show(menu, 2) }
         capture_menu("menu-repair");
-        assert_eq!(d.menu.driver.get("visible"), 0);
         assert_eq!(d.menu.volume.holder.get("visible"), 0);
-        assert_eq!(d.menu.repair.get("visible"), 0);
+        assert_eq!(d.menu.bluetooth.get("visible"), 1);
         unsafe { qt_show(menu, 0) }
         for (page, w) in [("repair", d.main), ("repair-quick", d.quick)] {
             let file = format!("../../build/rust-{theme}-{page}.png");
             assert!(unsafe { qt_capture(w.0, c(&file).as_ptr()) });
         }
-        d.event(CONNECT, 0).unwrap();
-        assert!(PAUSE.load(SeqCst));
-        d.render(&missing);
-        assert_eq!(d.menu.auto_connect.get("checked"), 0);
-        d.event(CONNECT, 0).unwrap();
-        assert!(!PAUSE.load(SeqCst));
+        assert!(d.control.get() == Control::Disconnect);
         model.power = Some(80);
         model.volume = Some((56, false));
         model.streaming = true;
-        model.status = "已连接   ·   960 kbps".into();
+        model.status = "L2HC 已启用   ·   960 kbps".into();
         d.render(&model);
         assert!(unsafe { qt_test_monitor(d.monitor.0, true) });
         let file = format!("../../build/rust-{theme}-resumed.png");
@@ -1232,6 +1268,7 @@ fn render_dashboard() {
 #[ignore = "requires Windows audio service and Qt; run in release mode"]
 fn drag_refresh_budget() {
     init();
+    connection().request(true);
     STREAMING.store(true, SeqCst);
     let d = Dashboard::new();
     let now = Instant::now();

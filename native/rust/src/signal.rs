@@ -94,13 +94,14 @@ fn retry_initial_channel_only_when_busy() {
 }
 pub struct Signal<'a> {
     radio: &'a Radio,
+    attempt: crate::Attempt,
     label: u8,
     remote: u8,
     config: Vec<u8>,
     mtu: usize,
 }
 impl<'a> Signal<'a> {
-    pub fn connect(radio: &'a Radio, hz: u32, mode: usize) -> Result<(Self, usize)> {
+    pub fn connect(radio: &'a Radio, hz: u32, attempt: crate::Attempt) -> Result<(Self, usize)> {
         for (msg, ms) in [
             (
                 &[63, 1, 1, 1, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 101][..],
@@ -115,6 +116,7 @@ impl<'a> Signal<'a> {
                 300,
             ),
         ] {
+            ensure!(attempt.active(), "connection cancelled");
             if let Err(e) = radio.call(1, msg, 44)
                 && matches!(e.raw_os_error(), Some(121 | 1167))
                 && ms == 80
@@ -124,24 +126,29 @@ impl<'a> Signal<'a> {
             sleep(Duration::from_millis(ms))
         }
         let mtu = open_signaling(
-            || radio.open(0),
+            || {
+                ensure!(attempt.active(), "connection cancelled");
+                radio.open(0)
+            },
             |ms| {
                 for _ in 0..ms / 100 {
-                    if !crate::active(mode) {
+                    if !attempt.active() {
                         return false;
                     }
                     sleep(Duration::from_millis(100));
                 }
-                crate::active(mode) && crate::audio::ready().is_ok()
+                attempt.active() && crate::audio::ready().is_ok()
             },
         )?;
         let mut s = Self {
             radio,
+            attempt,
             label: 0,
             remote: 0,
             config: vec![],
             mtu,
         };
+        ensure!(attempt.active(), "connection cancelled");
         let _ = radio.call(1, PROFILE, 44);
         sleep(Duration::from_millis(200));
         let list = s.cmd(1, &[])?;
@@ -162,6 +169,7 @@ impl<'a> Signal<'a> {
                 s.remote = id;
                 s.config = cie;
                 s.cmd(6, &[id])?;
+                ensure!(attempt.active(), "connection cancelled");
                 let media = radio.open(1)?;
                 s.cmd(7, &[id])?;
                 return Ok((s, media));
@@ -226,10 +234,14 @@ impl<'a> Signal<'a> {
         Ok(None)
     }
     fn request(&mut self, id: u8, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        // SUSPEND and CLOSE still need to run on a cancelled stream.
+        let closing = matches!(id, 8 | 9);
+        ensure!(closing || self.attempt.active(), "connection cancelled");
         self.label = self.label.wrapping_add(16);
         self.send(self.label, id, data)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
+            ensure!(closing || self.attempt.active(), "connection cancelled");
             if let Some((h, s, v)) = self.receive()?
                 && h & 240 == self.label
             {

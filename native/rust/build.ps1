@@ -3,6 +3,7 @@ param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
+$version = & "$root/native/version.ps1"
 $out="$root\build\rust"
 $helper="$root\build\native\install\l2hc-install.exe"
 $previous=$env:L2HC_RC
@@ -49,9 +50,10 @@ try {
     Copy-Item "$PSScriptRoot\qt-notices\*.txt" -Destination "$out\qt-notices"
     Copy-Item "$qt\sbom\qtbase-6.10.2.cdx.json" -Destination "$out\qt-notices"
     if (!$PlayerOnly) {
+        & "$PSScriptRoot/notices.ps1" -Offline:$Offline
         & $helper check
         Set-Location "$root\native\desktop"
-        makensis /V2 "/DROOT=$root" "/DOUTFILE=$out\WinClip-Setup.exe" "/DHELPER=$helper" "/DRUST_TRAY=$out\WinClip.exe" setup.nsi
+        makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$out\WinClip-Setup.exe" "/DHELPER=$helper" "/DRUST_TRAY=$out\WinClip.exe" setup.nsi
     }
     Get-ChildItem "$out\*.exe" | Select-Object FullName,Length
 } finally {

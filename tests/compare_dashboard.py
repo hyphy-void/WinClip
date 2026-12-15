@@ -15,7 +15,7 @@ t = MagicMock()
 t.icon_path = tray.Tray.icon_path
 t.settings = preferences.Settings()
 t.snapshot = ("streaming", 960, 0)
-t.status.return_value = "已连接   ·   960 kbps"
+t.status.return_value = "L2HC 已启用   ·   960 kbps"
 t.next_action = None
 t.history = monitor.History()
 t.devices.return_value = ["profile"]
@@ -52,6 +52,20 @@ with (
     d.show()
     for dark in [False, True]:
         theme = ["light", "dark"][dark]
+        # The Rust player exposes one Bluetooth action per surface.
+        for page, button in [
+            ("home", "断开耳机"),
+            ("quick", "断开耳机"),
+            ("disconnected", "连接耳机"),
+            ("waiting", "连接耳机"),
+        ]:
+            labels = QImage(f"build/rust-{theme}-{page}.png").text("controls").splitlines()
+            if labels.count(button) != 1 or any(t in labels for t in ("暂停 L2HC", "恢复 L2HC", "跟随系统蓝牙")):
+                raise AssertionError(f"Unexpected connection action on {theme}-{page}: {labels}")
+            if page in ("quick", "waiting") and "退出服务" in labels:
+                raise AssertionError("Quick panel must not offer exit")
+            if ("断开耳机" in labels) != (page in ("home", "quick")):
+                raise AssertionError(f"Unexpected Bluetooth action on {theme}-{page}: {labels}")
         for page, expected_text in [("warmup", "640 kbps"), ("previous", "上次会话")]:
             image = QImage(f"build/rust-{theme}-{page}.png")
             labels = image.text("controls").splitlines()
@@ -71,7 +85,7 @@ with (
             key = f"{theme}-{part}"
             ref = w.grab()
             actual = QImage(f"build/rust-{key}.png")
-            expected = []
+            expected = ["卸载 WinClip"] if part == "settings" else []
             for child in w.findChildren(QWidget):
                 if not child.isVisibleTo(w):
                     continue
@@ -83,6 +97,12 @@ with (
                     continue
                 if child == d.battery:
                     text = text.removeprefix("耳机电量 ")
+                if child == d.connect:
+                    text = "断开耳机"
+                if text == "恢复原厂驱动…":
+                    text = "退出服务"
+                if text.startswith("恢复后会移除虚拟耳机"):
+                    text = "耳机连接后自动启用 L2HC。退出服务后恢复 Windows 原厂驱动。"
                 if text:
                     expected.append(" ".join(text.split()))
             if ref.isNull() or actual.isNull() or ref.size() != actual.size():

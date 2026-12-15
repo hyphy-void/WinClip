@@ -30,9 +30,17 @@ $earbuds = '将此处替换为 list 中 present BthA2dp 后面的完整实例 ID
 
 ## 播放器的音频输出自动修复
 
-Rust 安装包与应用内的驱动安装使用 `deploy-player [蓝牙地址]`。它沿用 `deploy` 的目标校验和回滚流程，并在驱动配置成功后通过 Windows 任务计划程序注册或更新 `L2HC-AudioRepair-v1`。覆盖安装时即使两套驱动都已存在，也会检查该任务。任务使用管理员的 S4U 非交互会话，桌面用户只有读取和执行权限。唯一操作为系统目录中的 `pnputil.exe /restart-device /deviceid "ROOT\L2hcAudio" /class MEDIA`。恢复原厂驱动及卸载均使用 `revert`，即使设备已被移除也会尝试清理匹配的任务。同名但定义不匹配的任务不会被替换或删除。
+安装程序在管理员授权时为托盘程序配置按需任务 WinClip-DriverSession-v1，将助手和所选耳机地址、已发布的 INF 文件名保存到管理员可写的 %ProgramFiles%\WinClipDriver。该任务没有触发器，固定执行助手的 driver-session，不接收播放器传入的命令、路径或设备。可用 validate-session 验证定义，用 check-session 检查本机配置。
 
-任务注册失败且驱动已就绪时，`deploy-player` 返回 `0x20000001`，安装包保留正常播放功能。若虚拟耳机输出缺失，可重新运行安装程序配置按需任务。独立命令 `deploy` 只配置驱动。`validate-repair` 使用 Windows 的只验证模式检查任务定义，`check-repair` 核对现有任务。两者均不注册或执行任务。
+恢复前会检查目标设备上由 L2hcBth.inf 写入的设备权限。仅在描述符与该驱动的设置完全一致时清除它，防止切换到 Windows 原厂驱动后遗留自定义权限。若存在其他设备策略，安装前检查会拒绝覆盖。恢复后，播放器会检查实际立体声输出，必要时用 [BluetoothSetServiceState](https://learn.microsoft.com/en-us/windows/win32/api/bluetoothapis/nf-bluetoothapis-bluetoothsetservicestate) 刷新这副耳机的 Audio Sink 服务。
+
+启动托盘时，助手核对已选耳机和 Windows INF 的 SHA-256，绑定 L2hcBth 并启用虚拟耳机。正常退出时托盘先隐藏自己的虚拟耳机输出。托盘释放互斥锁或进程异常结束时，助手恢复原厂 A2DP 并尝试停用虚拟耳机。若其他程序仍占用音频设备，Windows 可能拒绝停用，错误写入 output-error.log。退出不移除包和任务。最近一次切换记录位于助手目录下的 session.log。卸载时撤销任务并删除助手。
+
+Rust 安装包使用 `deploy-player [蓝牙地址]`。它沿用 `deploy` 的目标校验和回滚流程，并在驱动配置成功后通过 Windows 任务计划程序注册或更新 `L2HC-AudioRepair-v1`。覆盖安装时即使两套驱动都已存在，也会检查该任务。任务使用管理员的 S4U 非交互会话，桌面用户只有读取和执行权限。唯一操作为系统目录中的 `pnputil.exe /restart-device /deviceid "ROOT\L2hcAudio" /class MEDIA`。默认卸载使用 `revert`，即使设备已被移除也会尝试清理匹配的任务。同名但定义不匹配的任务不会被替换或删除。
+
+勾选「彻底卸载」时，托盘程序通过 `--remove --purge` 调用安装助手的 `purge` 命令。助手先执行普通还原，再清理旧版驱动留下的非活动音频输入节点，并通过 SetupAPI 移除原始 INF 名称和 SHA-256 均匹配的驱动包。可用 `list-cached` 只读检查匹配结果。不会强制移除占用中的包，也不会删除蓝牙配对。服务若被 Windows 标为待删除，需要等系统释放句柄或重启。个人设置和日志仅在助手成功后由当前用户进程按文件名清理。
+
+可选的音频修复任务注册失败且驱动已就绪时，`deploy-player` 返回 `0x20000001`，安装包保留正常播放功能。若虚拟耳机输出缺失，可重新运行安装程序配置按需任务。独立命令 `deploy` 只配置驱动。`validate-repair` 使用 Windows 的只验证模式检查任务定义，`check-repair` 核对现有任务。两者均不注册或执行任务。
 
 ## 安装
 

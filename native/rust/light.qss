@@ -1,6 +1,8 @@
 QWidget { color: #0d2243; font: 14px "Microsoft YaHei UI"; }
 QLabel#muted, QLabel#profile, QLabel#connection, QLabel#tagline { color: #425979; }
 QLabel#rate, QPushButton#open { color: #005dcc; }
+QPushButton#uninstall { color: #ae2837; }
+QPushButton#uninstall:hover { background: #fff0f1; border-color: #e8979e; }
 QFrame#divider { background: rgba(46,88,150,38); }
 QWidget#volume { background: rgba(255,255,255,88); border: 1px solid rgba(255,255,255,155); }
 QPushButton, QComboBox { background: rgba(255,255,255,95); border: 1px solid rgba(255,255,255,168); }

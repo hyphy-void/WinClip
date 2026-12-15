@@ -23,7 +23,8 @@ try {
     }
     & $helper check
     if ($LASTEXITCODE) {throw 'Driver files do not match this build. Run native/build.ps1 first.'}
-    & makensis /V2 "/DROOT=$root" "/DOUTFILE=$out\WinClip-Python-Setup.exe" "/DHELPER=$helper" `
+    $version = & "$root/native/version.ps1"
+    & makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$out\WinClip-Python-Setup.exe" "/DHELPER=$helper" `
         native/desktop/setup.nsi
     if ($LASTEXITCODE) {throw 'NSIS packaging failed'}
     Write-Host "$out\WinClip-Python-Setup.exe"

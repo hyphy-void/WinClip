@@ -3,15 +3,19 @@ use std::{
     fs::File,
     io,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr::null,
 };
 use windows_sys::{
+    Wdk::Devices::Bluetooth::DEVPKEY_Bluetooth_DeviceAddress,
     Win32::{
         Devices::DeviceAndDriverInstallation::*,
+        Devices::Properties::{
+            DEVPKEY_Device_FriendlyName, DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING,
+        },
         Foundation::*,
         Networking::WinSock::*,
         Storage::FileSystem::FILE_FLAG_OVERLAPPED,
@@ -23,14 +27,10 @@ use windows_sys::{
 pub struct Radio(File);
 // The same headset can disconnect and reconnect between two dashboard ticks.
 static PEER: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-// Keep only the last address for the playback worker's short retry wait.
-thread_local! {
-    static LAST_PEER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-pub fn last_peer() -> u64 {
-    LAST_PEER.get()
-}
 pub fn connected(address: u64) -> Option<bool> {
+    connected_on(std::ptr::null_mut(), address)
+}
+fn connected_on(radio: HANDLE, address: u64) -> Option<bool> {
     use windows_sys::Win32::Devices::Bluetooth::{BLUETOOTH_DEVICE_INFO, BluetoothGetDeviceInfo};
     if address == 0 {
         return None;
@@ -40,8 +40,147 @@ pub fn connected(address: u64) -> Option<bool> {
         ..Default::default()
     };
     info.Address.Anonymous.ullLong = address;
-    let rc = unsafe { BluetoothGetDeviceInfo(std::ptr::null_mut(), &mut info) };
+    let rc = unsafe { BluetoothGetDeviceInfo(radio, &mut info) };
     (rc == ERROR_SUCCESS).then_some(info.fConnected != 0)
+}
+
+pub fn request_disconnect() -> Result<()> {
+    let target =
+        installed_peer().ok_or_else(|| anyhow::anyhow!("无法确认目标耳机，请打开蓝牙设置"))?;
+    let mut state = crate::connection();
+    ensure!(state.online == Some(true), "耳机当前未连接");
+    state.request(false);
+    state.disconnect = Some(target);
+    Ok(())
+}
+
+// BluetoothFindFirstRadio returns a radio handle and a separately owned
+// enumeration handle. Only send the address to its connected local radio.
+fn connected_radio(address: u64) -> Result<OwnedHandle> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    ensure!(installed_peer() == Some(address), "headset changed");
+    let params = BLUETOOTH_FIND_RADIO_PARAMS {
+        dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+    };
+    let mut handle = std::ptr::null_mut();
+    unsafe {
+        let find = BluetoothFindFirstRadio(&params, &mut handle);
+        if find.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let result = loop {
+            let radio = OwnedHandle::from_raw_handle(handle);
+            if connected_on(radio.as_raw_handle(), address) == Some(true) {
+                break Ok(radio);
+            }
+            if BluetoothFindNextRadio(find, &mut handle) == 0 {
+                break Err(anyhow::anyhow!("no connected radio for this headset"));
+            }
+        };
+        BluetoothFindRadioClose(find);
+        result
+    }
+}
+
+fn disconnect_device(address: u64) -> Result<()> {
+    const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x41000c; // bthioctl.h, BTH_CTL(3)
+    let radio = connected_radio(address)?;
+    let mut used = 0;
+    unsafe {
+        if DeviceIoControl(
+            radio.as_raw_handle(),
+            IOCTL_BTH_DISCONNECT_DEVICE,
+            (&raw const address).cast(),
+            size_of::<u64>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut used,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only follow check requiring an online L2hcBth headset"]
+fn follow_connected_headset_without_opening_media() {
+    use crate::{Connection, STOP, SeqCst, connection};
+    let _guard = crate::SUPERVISOR_TEST.lock().unwrap();
+    let address = installed_peer().unwrap();
+    let radio = connected_radio(address).unwrap();
+    assert_eq!(connected_on(radio.as_raw_handle(), address), Some(true));
+    assert!(connected_radio(address ^ 1).is_err());
+    *connection() = Connection::new();
+    let thread = std::thread::spawn(monitor);
+    for _ in 0..30 {
+        if connection().requested {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let started = connection().requested;
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    STOP.store(true, SeqCst);
+    thread.join().unwrap();
+    STOP.store(false, SeqCst);
+    assert!(started);
+    assert!(!crate::paused());
+    assert_eq!(peer(), (0, 0));
+}
+
+// Independent of the dashboard and of blocking handshakes. The file handle
+// for L2hcBth is opened exclusively by the playback worker, never by this poll.
+pub fn monitor() {
+    use crate::{Duration, STOP, SeqCst, connection, sleep};
+    let mut last = None;
+    while !STOP.load(SeqCst) {
+        let target = installed_peer();
+        let online = target.or(last).and_then(connected);
+        // A missing interface may still let us detect the old device going
+        // offline, but must never trigger playback on a stale address.
+        let action = {
+            let mut state = connection();
+            if target.is_some() && last.is_some() && target != last {
+                state.observe(Some(false));
+            }
+            if target.is_some() || online == Some(false) {
+                state.observe(online);
+            }
+            if target.is_some() {
+                last = target;
+            }
+            state.disconnect.filter(|_| !state.busy)
+        };
+        if let Some(address) = action {
+            let result = if connected(address) == Some(false) {
+                Ok(())
+            } else {
+                disconnect_device(address)
+            };
+            let mut offline = connected(address) == Some(false);
+            for _ in 0..30 {
+                if offline || result.is_err() || STOP.load(SeqCst) {
+                    break;
+                }
+                sleep(Duration::from_millis(100));
+                offline = connected(address) == Some(false);
+            }
+            let mut state = connection();
+            state.disconnect = None;
+            if offline {
+                state.observe(Some(false));
+            } else {
+                state.request(true); // Link stayed up, so restore audio.
+                drop(state);
+                crate::write_log(&format!("Bluetooth disconnect unconfirmed: {result:?}"));
+            }
+            crate::tray::refresh();
+        }
+        sleep(Duration::from_millis(300));
+    }
 }
 impl Drop for Radio {
     fn drop(&mut self) {
@@ -83,17 +222,13 @@ fn peer_node(peer: u64, prefix: &str, suffix: &str) -> Option<u32> {
         Some(node)
     }
 }
-pub fn name() -> Option<String> {
-    let node = peer_node(peer().0, r"BTHENUM\DEV_", r"\")?;
-    let key = DEVPROPKEY {
-        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-        pid: 14,
-    };
+fn node_string(node: u32, key: &DEVPROPKEY) -> Option<String> {
     let mut buf = [0u16; 256];
     let (mut size, mut ty) = (std::mem::size_of_val(&buf) as u32, 0);
     unsafe {
-        if CM_Get_DevNode_PropertyW(node, &key, &mut ty, buf.as_mut_ptr().cast(), &mut size, 0) != 0
-            || ty != windows_sys::Win32::Devices::Properties::DEVPROP_TYPE_STRING
+        if CM_Get_DevNode_PropertyW(node, key, &mut ty, buf.as_mut_ptr().cast(), &mut size, 0)
+            != CR_SUCCESS
+            || ty != DEVPROP_TYPE_STRING
         {
             return None;
         }
@@ -101,6 +236,50 @@ pub fn name() -> Option<String> {
     let s = String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0)?]);
     let name = s.trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+// Resolve only the unique L2hcBth interface. Opening Radio would take the
+// exclusive handle and publish a live peer even when playback was cancelled.
+pub fn installed_peer() -> Option<u64> {
+    let path: Vec<_> = device().ok()?.encode_wide().chain([0]).collect();
+    let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
+    let (mut size, mut ty, mut node) = (size_of_val(&id) as u32, 0, 0);
+    unsafe {
+        if CM_Get_Device_Interface_PropertyW(
+            path.as_ptr(),
+            &DEVPKEY_Device_InstanceId,
+            &mut ty,
+            id.as_mut_ptr().cast(),
+            &mut size,
+            0,
+        ) != CR_SUCCESS
+            || ty != DEVPROP_TYPE_STRING
+            || CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0) != CR_SUCCESS
+        {
+            return None;
+        }
+    }
+    let address = node_string(node, &DEVPKEY_Bluetooth_DeviceAddress)?;
+    if address.len() != 12 || !address.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(&address, 16).ok()
+}
+
+pub fn name() -> Option<String> {
+    let address = match peer().0 {
+        0 => installed_peer()?,
+        active => active,
+    };
+    let node = peer_node(address, r"BTHENUM\DEV_", r"\")?;
+    node_string(node, &DEVPKEY_Device_FriendlyName)
+}
+#[test]
+#[ignore = "requires a configured L2hcBth headset with a Windows friendly name"]
+fn disconnected_headset_name() {
+    assert_eq!(peer(), (0, 0));
+    assert!(name().is_some_and(|s| !s.is_empty()));
+    assert_eq!(peer(), (0, 0));
 }
 // Query only the hands-free service belonging to the active KMDF peer.
 pub fn battery(peer: u64) -> Option<u8> {
@@ -145,7 +324,6 @@ impl Radio {
                 .map_err(|_| anyhow::anyhow!("invalid address"))?,
         );
         ensure!((1..1 << 48).contains(&address));
-        LAST_PEER.set(address);
         let mut peer = PEER.lock().unwrap();
         *peer = (address, peer.1.wrapping_add(1));
         Ok(r)
@@ -241,4 +419,129 @@ pub fn advertised<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
         ensure!(rc == 0, "SDP cleanup");
         result
     }
+}
+
+pub fn stock_sink(peer: u64) -> bool {
+    use windows_sys::Win32::Devices::Properties::DEVPKEY_Device_Service;
+    peer_node(peer, r"BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}", "_")
+        .and_then(|node| node_string(node, &DEVPKEY_Device_Service))
+        .is_some_and(|service| service.eq_ignore_ascii_case("BthA2dp"))
+}
+
+// Once disable succeeds we must finish enabling the same service even if the
+// Bluetooth link drops or the player is already shutting down.
+fn cycle_sink(mut set: impl FnMut(bool) -> u32, mut delay: impl FnMut()) -> Result<()> {
+    let rc = set(false);
+    ensure!(rc == ERROR_SUCCESS, "A2DP service disable {rc}");
+    let mut rc = set(true);
+    for _ in 0..2 {
+        if rc == ERROR_SUCCESS {
+            return Ok(());
+        }
+        delay();
+        rc = set(true);
+    }
+    ensure!(rc == ERROR_SUCCESS, "A2DP service enable {rc}");
+    Ok(())
+}
+
+const AUDIO_SINK: GUID = GUID::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
+fn paired_info(peer: u64) -> Result<windows_sys::Win32::Devices::Bluetooth::BLUETOOTH_DEVICE_INFO> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    info.Address.Anonymous.ullLong = peer;
+    ensure!(
+        unsafe { BluetoothGetDeviceInfo(std::ptr::null_mut(), &mut info) } == ERROR_SUCCESS
+            && info.fAuthenticated != 0,
+        "Headset no longer paired"
+    );
+    Ok(info)
+}
+
+pub fn refresh_stock_sink(peer: u64) -> Result<()> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    let info = paired_info(peer)?;
+    ensure!(
+        info.fConnected != 0 && stock_sink(peer),
+        "Stock headset changed"
+    );
+    let marker = crate::home().join("pending-stock-sink");
+    std::fs::write(&marker, format!("{peer:012X}"))?;
+    let mut disabled = false;
+    let result = cycle_sink(
+        |enable| {
+            let state = if enable {
+                BLUETOOTH_SERVICE_ENABLE
+            } else {
+                BLUETOOTH_SERVICE_DISABLE
+            };
+            let rc = unsafe {
+                BluetoothSetServiceState(std::ptr::null_mut(), &info, &AUDIO_SINK, state)
+            };
+            if rc == ERROR_SUCCESS {
+                disabled = !enable;
+            }
+            rc
+        },
+        || std::thread::sleep(std::time::Duration::from_millis(300)),
+    );
+    if !disabled {
+        let _ = std::fs::remove_file(marker);
+    }
+    result
+}
+
+// Recover an interrupted service refresh only for the configured headset.
+pub fn complete_pending_sink(peer: u64) -> Result<()> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    let marker = crate::home().join("pending-stock-sink");
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(&format!("{peer:012X}")) {
+        return Ok(());
+    }
+    if !stock_sink(peer) && installed_peer().is_none() {
+        let info = paired_info(peer)?;
+        let rc = unsafe {
+            BluetoothSetServiceState(
+                std::ptr::null_mut(),
+                &info,
+                &AUDIO_SINK,
+                BLUETOOTH_SERVICE_ENABLE,
+            )
+        };
+        ensure!(
+            rc == ERROR_SUCCESS || stock_sink(peer),
+            "A2DP service recovery {rc}"
+        );
+    }
+    std::fs::remove_file(marker)?;
+    Ok(())
+}
+
+#[test]
+fn service_refresh_always_pairs_disable_with_enable() {
+    let mut calls = vec![];
+    let result = cycle_sink(
+        |enable| {
+            calls.push(enable);
+            if calls.len() == 2 { 170 } else { 0 }
+        },
+        || {},
+    );
+    assert!(result.is_ok());
+    assert_eq!(calls, [false, true, true]);
+    calls.clear();
+    assert!(
+        cycle_sink(
+            |enable| {
+                calls.push(enable);
+                5
+            },
+            || {}
+        )
+        .is_err()
+    );
+    assert_eq!(calls, [false]);
 }

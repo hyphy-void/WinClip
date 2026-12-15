@@ -40,10 +40,6 @@ class MenuRow final : public QPushButton {
                 p.drawLine(x,y+2,x,17);
                 p.drawEllipse(QPoint(x,y),2,2);
             }
-        } else if (name == "autoConnect") {
-            p.drawPolyline(QPolygonF{{6,6},{14,14},{10,18},{10,2},{14,6},{6,14}});
-            p.drawArc(QRectF(2,2,16,16),-28*16,56*16);
-            p.drawArc(QRectF(2,2,16,16),152*16,56*16);
         } else if (name == "startup") {
             p.drawRoundedRect(QRectF(2,3,16,12),2.5,2.5);
             p.drawLine(7,18,13,18);
@@ -55,21 +51,13 @@ class MenuRow final : public QPushButton {
         } else if (name == "quit") {
             p.drawArc(QRectF(3,3.5,14,14),125*16,290*16);
             p.drawLine(10,2,10,10);
-        } else if (name == "driver") {
-            p.drawRoundedRect(QRectF(4,4,12,12),3,3);
-            p.drawRoundedRect(QRectF(8,8,4,4),1,1);
-            for (int i : {7,13}) {
-                p.drawLine(i,2,i,4); p.drawLine(i,16,i,18);
-                p.drawLine(2,i,4,i); p.drawLine(16,i,18,i);
-            }
-        } else if (name == "repair") {
-            p.drawArc(QRectF(3,3,14,14),40*16,285*16);
-            p.drawPolyline(QPolygonF{{11,6},{16,6},{16,1}});
+        } else if (name == "bluetooth") {
+            p.drawPolyline(QPolygonF{{6,6},{14,14},{10,18},{10,2},{14,6},{6,14}});
         }
     }
 public:
     MenuRow(const QString& name, const QString& label) : QPushButton(label) {
-        setCheckable(name=="autoConnect" || name=="startup");
+        setCheckable(name=="startup");
         setProperty("menuRow",true);
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
         setCursor(Qt::PointingHandCursor);

@@ -6,6 +6,7 @@ mod mdct;
 mod radio;
 mod signal;
 mod tray;
+mod update;
 use anyhow::{Result, ensure};
 use std::{
     io::Write,
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 static STOP: AtomicBool = AtomicBool::new(false);
-static PAUSE: AtomicBool = AtomicBool::new(false);
+static CONNECTION: Mutex<Connection> = Mutex::new(Connection::new());
 static MODE: AtomicUsize = AtomicUsize::new(0);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static HISTORY: Mutex<Vec<dashboard::Sample>> = Mutex::new(Vec::new());
@@ -48,10 +49,89 @@ fn log(s: &str) {
 fn wait_until(t: Instant) {
     sleep(t.saturating_duration_since(Instant::now()))
 }
-fn active(mode: usize) -> bool {
-    !STOP.load(SeqCst) && !PAUSE.load(SeqCst) && MODE.load(SeqCst) == mode
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Idle {
+    Waiting,
+    Failed,
 }
-fn session(mode: usize, limit: u64) -> Result<()> {
+struct Connection {
+    requested: bool,
+    // Only an explicit user action may initiate a link to an offline peer.
+    dialing: bool,
+    generation: u64,
+    busy: bool,
+    online: Option<bool>,
+    idle: Idle,
+    disconnect: Option<u64>,
+}
+impl Connection {
+    const fn new() -> Self {
+        Self {
+            requested: false,
+            dialing: false,
+            generation: 0,
+            busy: false,
+            online: None,
+            idle: Idle::Waiting,
+            disconnect: None,
+        }
+    }
+    fn request(&mut self, enabled: bool) {
+        if enabled && self.disconnect.is_some() {
+            return;
+        }
+        if !enabled {
+            self.generation += 1;
+        }
+        self.requested = enabled;
+        self.dialing = enabled && self.online != Some(true);
+        self.idle = Idle::Waiting;
+    }
+    fn observe(&mut self, online: Option<bool>) {
+        // A transient query failure is not a Bluetooth disconnection.
+        if online.is_none() || online == self.online {
+            return;
+        }
+        self.online = online;
+        if online == Some(false) {
+            if self.dialing {
+                return;
+            }
+            self.request(false);
+            self.disconnect = None;
+            self.idle = Idle::Waiting;
+        } else {
+            self.dialing = false;
+            if !self.requested {
+                self.request(true);
+            }
+        }
+    }
+    fn attempt(&self) -> Option<Attempt> {
+        self.requested.then(|| Attempt {
+            generation: self.generation,
+            mode: MODE.load(SeqCst),
+        })
+    }
+}
+fn connection() -> std::sync::MutexGuard<'static, Connection> {
+    CONNECTION.lock().unwrap()
+}
+fn paused() -> bool {
+    !connection().requested
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Attempt {
+    generation: u64,
+    mode: usize,
+}
+impl Attempt {
+    fn active(self) -> bool {
+        !STOP.load(SeqCst) && connection().attempt() == Some(self)
+    }
+}
+fn session(attempt: Attempt, limit: u64) -> Result<()> {
+    let mode = attempt.mode;
     let started = Instant::now();
     let hz = if mode == 48 { 48000 } else { 96000 };
     let mut enc = codec::Encoder::new(hz)?;
@@ -61,9 +141,9 @@ fn session(mode: usize, limit: u64) -> Result<()> {
         tray::refresh();
     }
     radio::advertised(|| {
-        let (mut signal, mtu) = signal::Signal::connect(&r, hz, mode)?;
+        let (mut signal, mtu) = signal::Signal::connect(&r, hz, attempt)?;
         log(&format!("START accepted · MTU {mtu}"));
-        if !active(mode) {
+        if !attempt.active() {
             return signal.finish();
         }
         let mut cap = audio::Capture::new(true)?;
@@ -97,7 +177,7 @@ fn session(mode: usize, limit: u64) -> Result<()> {
             });
             let mut deadline = Instant::now() + Duration::from_millis(20);
             let pump = (|| -> Result<()> {
-                while active(mode) && (limit == 0 || frames < limit) {
+                while attempt.active() && (limit == 0 || frames < limit) {
                     if reader.is_finished() || writer.is_finished() {
                         break;
                     }
@@ -201,10 +281,20 @@ fn watch(limit: u64) -> Result<()> {
     supervise(
         limit,
         || {
-            radio::device()?;
             if limit == 0 {
+                // Outgoing L2CAP requests can establish a Windows Bluetooth
+                // link. Allow that only on a manual click, not an auto-retry.
+                let address =
+                    radio::installed_peer().ok_or_else(|| anyhow::anyhow!("找不到目标耳机"))?;
+                let online = radio::connected(address);
+                {
+                    let mut state = connection();
+                    state.observe(online);
+                    ensure!(online == Some(true) || state.dialing, "等待耳机连接");
+                }
                 repair.probe()
             } else {
+                radio::device()?;
                 audio::ready()
             }
         },
@@ -259,7 +349,7 @@ fn retries_back_off_when_offline() {
 fn supervise(
     limit: u64,
     mut probe: impl FnMut() -> Result<()>,
-    mut play: impl FnMut(usize, u64) -> Result<()>,
+    mut play: impl FnMut(Attempt, u64) -> Result<()>,
     mut delay: impl FnMut(Duration),
     mut report: impl FnMut(&str),
 ) -> Result<()> {
@@ -267,14 +357,14 @@ fn supervise(
     let mut failures = 0u32;
     let mut probing = false;
     while !STOP.load(SeqCst) {
-        if PAUSE.load(SeqCst) {
+        let current = connection().attempt();
+        let Some(attempt) = current else {
             last_error.clear();
             failures = 0;
-            *STATUS.lock().unwrap() = "已暂停".into();
-            sleep(Duration::from_millis(100));
+            *STATUS.lock().unwrap() = "等待耳机连接".into();
+            delay(Duration::from_millis(100));
             continue;
-        }
-        let mode = MODE.load(SeqCst);
+        };
         // Windows may remove the render endpoint while Bluetooth stays up.
         // Avoid repeatedly starting and aborting the headset's media stream.
         let result = probe();
@@ -284,15 +374,53 @@ fn supervise(
         }
         let started = Instant::now();
         let result = result.and_then(|()| {
-            if !active(mode) {
-                return Ok(());
+            {
+                let mut state = connection();
+                if STOP.load(SeqCst) || state.attempt() != Some(attempt) {
+                    return Ok(());
+                }
+                state.busy = true;
             }
             last_error.clear();
             report("正在连接 FreeClip 2…");
-            play(mode, limit)
+            let result = play(attempt, limit);
+            connection().busy = false;
+            result
         });
         if limit != 0 {
             return result;
+        }
+        // Count short media failures separately from local audio repair.
+        if !probing
+            && HISTORY
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|s| s.stamp >= started && s.frames >= 1000)
+        {
+            failures = 0;
+        }
+        let retry = {
+            let mut state = connection();
+            if state.attempt() != Some(attempt) || STOP.load(SeqCst) {
+                failures = 0;
+                continue;
+            }
+            // Keep serving an online headset. An explicit offline dial is bounded.
+            let retry =
+                state.online == Some(true) || (probing && audio::repair::waiting()) || failures < 2;
+            if !retry {
+                state.request(false);
+                state.idle = Idle::Failed;
+            }
+            state.requested
+        };
+        if !retry {
+            if let Err(e) = result {
+                report(&format!("连接已结束 · {e:#}"));
+            }
+            tray::refresh();
+            continue;
         }
         if let Err(e) = result {
             let message = format!("正在重试 · {e:#}");
@@ -300,30 +428,233 @@ fn supervise(
                 report(&message);
                 last_error = message;
             }
-            if !probing && started.elapsed() >= Duration::from_secs(10) {
-                failures = 0;
-            }
-            let ticks = retry_ticks(probing, failures);
-            failures = failures.saturating_add(1);
-            // Only wake on an offline -> online edge. An already connected
-            // headset refusing a media channel still needs the full backoff.
-            let address = radio::last_peer();
-            let offline = !probing && radio::connected(address) == Some(false);
-            wait_retry(ticks, &mut delay, || {
-                if !active(mode) || (offline && radio::connected(address) == Some(true)) {
-                    failures = 0;
-                    return true;
-                }
-                false
-            });
-        } else {
-            failures = 0;
         }
+        // Even a clean early close must not spin opening new channels.
+        wait_retry(retry_ticks(probing, failures), &mut delay, || {
+            !attempt.active()
+        });
+        failures = if attempt.active() {
+            failures.saturating_add(1)
+        } else {
+            0
+        };
     }
     Ok(())
 }
+#[cfg(test)]
+static SUPERVISOR_TEST: Mutex<()> = Mutex::new(());
+
+#[test]
+#[ignore = "requires tray closed and an available FreeClip 2; connects, streams, disconnects and reconnects"]
+fn real_headset_round_trip() -> Result<()> {
+    let _guard = SUPERVISOR_TEST.lock().unwrap();
+    let address = radio::installed_peer().expect("configured headset");
+    let wait = |label: &str, seconds, ready: &dyn Fn() -> bool| -> Result<()> {
+        let start = Instant::now();
+        while !ready() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "{label}: {}",
+                dashboard::status()
+            );
+            sleep(Duration::from_millis(100));
+        }
+        println!(
+            "{label} after {:?}, Windows connected={:?}, {}",
+            start.elapsed(),
+            radio::connected(address),
+            dashboard::status()
+        );
+        Ok(())
+    };
+    *connection() = Connection::new();
+    let monitor = thread::spawn(radio::monitor);
+    let worker = thread::spawn(|| watch(0));
+    let result = (|| -> Result<()> {
+        wait("initial state", 4, &|| connection().online.is_some())?;
+        for pass in 0..2 {
+            if pass == 1 {
+                radio::request_disconnect()?;
+                wait("disconnected", 15, &|| {
+                    let s = connection();
+                    s.online == Some(false) && !s.busy
+                })?;
+                sleep(Duration::from_millis(900));
+                ensure!(paused() && radio::connected(address) == Some(false));
+            }
+            connection().request(true);
+            wait("streaming", 32, &|| {
+                STREAMING.load(SeqCst)
+                    && radio::connected(address) == Some(true)
+                    && HISTORY
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|s| s.frames >= 125)
+            })?;
+            println!("pass {}: {:?}", pass + 1, audio::output_name());
+        }
+        Ok(())
+    })();
+    STOP.store(true, SeqCst);
+    monitor.join().unwrap();
+    let finished = worker.join().unwrap();
+    STOP.store(false, SeqCst);
+    finished?;
+    result
+}
+
+#[test]
+fn explicit_connect_can_start_while_windows_is_offline() {
+    let mut state = Connection::new();
+    state.observe(Some(false));
+    assert!(state.attempt().is_none());
+    state.request(true);
+    let dial = state
+        .attempt()
+        .expect("explicit connect must be able to bring the link up");
+    state.observe(Some(false));
+    state.observe(Some(true));
+    assert!(state.attempt() == Some(dial));
+    state.observe(Some(false));
+    assert!(state.attempt().is_none());
+}
+
+#[test]
+fn automatic_start_waits_for_windows() {
+    let mut state = Connection::new();
+    assert!(
+        state.attempt().is_none(),
+        "must not initiate a Bluetooth connection at launch"
+    );
+    state.observe(None);
+    assert!(state.attempt().is_none());
+    state.observe(Some(true));
+    let first = state.attempt().unwrap();
+    for sample in [Some(true), None, Some(true)] {
+        state.observe(sample);
+        assert!(state.attempt() == Some(first));
+    }
+    state.observe(Some(false));
+    assert!(state.attempt().is_none());
+    state.observe(Some(true));
+    assert!(state.attempt().unwrap() != first);
+}
+
+#[test]
+fn bluetooth_disconnect_cancels_the_old_session_and_rearms_after_link_loss() {
+    let mut s = Connection::new();
+    s.observe(Some(true));
+    let original = s.attempt().unwrap();
+    s.request(false);
+    s.disconnect = Some(123);
+    s.request(true);
+    assert!(!s.requested);
+    s.observe(Some(false));
+    assert_eq!(s.disconnect, None);
+    assert!(!s.requested);
+    s.observe(Some(true));
+    assert!(s.attempt().unwrap() != original);
+}
+
+#[test]
+fn online_headset_recovers_after_repeated_errors() {
+    let _guard = SUPERVISOR_TEST.lock().unwrap();
+    *connection() = Connection::new();
+    connection().observe(Some(true));
+    let mut calls = 0;
+    let mut ticks = 0;
+    supervise(
+        0,
+        || Ok(()),
+        |_, _| {
+            calls += 1;
+            if calls == 5 {
+                connection().observe(Some(false));
+            }
+            anyhow::bail!("temporary error")
+        },
+        |_| {
+            ticks += 1;
+            if paused() || ticks > 500 {
+                STOP.store(true, SeqCst);
+            }
+        },
+        |_| {},
+    )
+    .unwrap();
+    STOP.store(false, SeqCst);
+    assert_eq!(calls, 5);
+    assert!(paused());
+}
+#[test]
+fn failed_offline_dial_stops_after_three_attempts() {
+    let _guard = SUPERVISOR_TEST.lock().unwrap();
+    *connection() = Connection::new();
+    connection().request(true);
+    let mut calls = 0;
+    let mut ticks = 0;
+    supervise(
+        0,
+        || Ok(()),
+        |_, _| {
+            calls += 1;
+            anyhow::bail!("handshake failed")
+        },
+        |_| {
+            ticks += 1;
+            if paused() || ticks > 40 {
+                STOP.store(true, SeqCst);
+            }
+        },
+        |_| {},
+    )
+    .unwrap();
+    STOP.store(false, SeqCst);
+    assert_eq!(connection().idle, Idle::Failed);
+    assert_eq!(dashboard::status(), "L2HC 启动失败");
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn cancel_invalidates_in_flight_offline_dial() {
+    let _guard = SUPERVISOR_TEST.lock().unwrap();
+    *connection() = Connection::new();
+    assert!(paused());
+    connection().request(true);
+    let mut calls = 0;
+    supervise(
+        0,
+        || Ok(()),
+        |attempt, _| {
+            calls += 1;
+            assert!(calls <= 2);
+            assert!(attempt.active());
+            connection().request(false);
+            assert_eq!(dashboard::status(), "正在取消连接…");
+            if calls == 1 {
+                connection().request(true);
+            }
+            assert!(!attempt.active());
+            anyhow::bail!("cancelled")
+        },
+        |_| {
+            assert!(paused());
+            assert_eq!(dashboard::status(), "等待耳机连接");
+            STOP.store(true, SeqCst);
+        },
+        |s| assert!(!s.contains("重试")),
+    )
+    .unwrap();
+    STOP.store(false, SeqCst);
+    assert_eq!(calls, 2);
+}
+
 #[test]
 fn reconnect_after_link_loss_and_endpoint_removal() {
+    let _guard = SUPERVISOR_TEST.lock().unwrap();
+    *connection() = Connection::new();
+    connection().observe(Some(true));
     let mut probes = 0;
     let mut calls = 0;
     let mut elapsed = Duration::ZERO;
@@ -370,6 +701,12 @@ fn run() -> Result<()> {
         return codec::probe_avx2();
     }
     match args.first().map(String::as_str) {
+        Some("--update-portable") => update::portable(),
+        Some("--self-test") => {
+            let mut encoder = codec::Encoder::configured(48000, false)?;
+            encoder.encode(&[0; 2880], 320)?;
+            Ok(())
+        }
         Some("--check") => {
             let enabled = !args.iter().any(|a| a == "--no-avx2");
             let _com = audio::Com::new()?;
@@ -390,7 +727,10 @@ fn run() -> Result<()> {
             ));
             Ok(())
         }
-        Some("--test-stream") => watch(1800),
+        Some("--test-stream") => {
+            connection().request(true);
+            watch(1800)
+        }
         Some("--deploy" | "--remove") => tray::drivers(&args),
         _ => tray::run(&args),
     }

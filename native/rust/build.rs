@@ -1,4 +1,5 @@
 fn main() {
+    let version = env!("CARGO_PKG_VERSION");
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let qt = root.join("../../build/qt/6.10.2/msvc2022_64");
     assert!(
@@ -20,6 +21,8 @@ fn main() {
         ])
         .define("NOMINMAX", None)
         .define("QT_NO_DEBUG", None)
+        .define("WINCLIP_VERSION", format!("\"{version}\"").as_str())
+        .file("update.cpp")
         .file("qt.cpp")
         .compile("qt_widgets");
     println!(
@@ -29,6 +32,8 @@ fn main() {
     for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
+    println!("cargo:rerun-if-changed=update.cpp");
+    println!("cargo:rustc-link-lib=winhttp");
     println!("cargo:rerun-if-env-changed=L2HC_RC");
     if let Ok(rc) = std::env::var("L2HC_RC") {
         println!("cargo:rerun-if-changed=tray.rc");
@@ -36,7 +41,16 @@ fn main() {
         let res = format!("{}/tray.res", std::env::var("OUT_DIR").unwrap());
         assert!(
             std::process::Command::new(rc)
-                .args(["/nologo", "/fo", &res, "tray.rc"])
+                .args([
+                    "/nologo",
+                    "/d",
+                    &format!("FILE_VERSION={},0", version.replace('.', ",")),
+                    "/d",
+                    &format!("VERSION_TEXT=\"{version}\""),
+                    "/fo",
+                    &res,
+                    "tray.rc"
+                ])
                 .status()
                 .unwrap()
                 .success()

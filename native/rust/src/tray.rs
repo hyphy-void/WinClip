@@ -1,5 +1,5 @@
 use super::*;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::{Foundation::*, System::Threading::*};
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -39,6 +39,7 @@ pub fn refresh() {
     }
 }
 pub static THEME: AtomicUsize = AtomicUsize::new(0);
+
 pub fn login(change: Option<bool>) -> Result<bool> {
     unsafe {
         let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -100,6 +101,9 @@ pub fn login(change: Option<bool>) -> Result<bool> {
 const REPAIR_UNAVAILABLE: u32 = 0x20000001;
 
 fn driver_command(remove: bool, target: &str) -> Result<String> {
+    if remove && target == "--purge" {
+        return Ok("purge".into());
+    }
     ensure!(
         target.is_empty()
             || (!remove && target.len() == 12 && target.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -121,6 +125,9 @@ fn driver_setup_includes_repair_in_one_invocation() {
         "deploy-player 0123456789AB"
     );
     assert_eq!(driver_command(true, "").unwrap(), "revert");
+    assert_eq!(driver_command(true, "--purge").unwrap(), "purge");
+    assert!(driver_command(false, "--purge").is_err());
+    assert!(driver_command(true, "--purge extra").is_err());
     assert!(driver_command(false, "0123456789AB extra").is_err());
     assert!(driver_command(true, "0123456789AB").is_err());
 }
@@ -171,11 +178,156 @@ pub fn system_tool(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&dir[..n])).join(name))
 }
 
+fn selected_address(value: &str) -> Option<u64> {
+    if value.len() != 12 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(value, 16).ok().filter(|&a| a != 0)
+}
+fn configured_address() -> Option<u64> {
+    let mut path = [0u16; 260];
+    if unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_PROGRAM_FILES as i32,
+            null_mut(),
+            0,
+            path.as_mut_ptr(),
+        )
+    } < 0
+    {
+        return None;
+    }
+    let dir = String::from_utf16(&path[..path.iter().position(|&x| x == 0)?]).ok()?;
+    let config =
+        std::fs::read_to_string(PathBuf::from(dir).join(r"WinClipDriver\device.txt")).ok()?;
+    selected_address(config.split_whitespace().next()?)
+}
+
+#[test]
+fn release_only_an_exact_configured_address() {
+    assert_eq!(selected_address("0123456789ab"), Some(0x0123456789ab));
+    for value in [
+        "",
+        "000000000000",
+        "123456789ab",
+        "0123456789ab extra",
+        "0123456789ag",
+    ] {
+        assert_eq!(selected_address(value), None);
+    }
+}
+
+// Run as the interactive user, never in the elevated driver helper. Don't
+// follow junctions or recurse into backups, bonds, or unknown files.
+fn clear_settings(dir: &std::path::Path) -> Result<()> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let meta = match dir.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    ensure!(
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "设置目录异常，已保留"
+    );
+    for name in [
+        "adaptive-default",
+        "native.log",
+        "native.stop",
+        "preferences.json",
+        "rust-auto-connect",
+        "update-check",
+        "disable-updates",
+        "rust-mode",
+        "rust-theme",
+        "rust.log",
+        "rust.old",
+        "tray.log",
+        "winclip-hidden-output",
+    ] {
+        let path = dir.join(name);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            result => {
+                let file = result?;
+                ensure!(
+                    file.is_file() && file.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "设置文件异常，已保留"
+                );
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+    if dir.read_dir()?.next().is_none() {
+        std::fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn purge_preserves_backups_pairing_and_unrelated_files() -> Result<()> {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!(
+        "winclip-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    fs::create_dir(dir.join("backups"))?;
+    let keep = ["backups/rust.log", "pairing.dpapi", "notes.txt"];
+    let clear = [
+        "rust.log",
+        "rust.old",
+        "rust-theme",
+        "winclip-hidden-output",
+        "preferences.json",
+    ];
+    for name in keep.iter().chain(&clear) {
+        fs::write(dir.join(name), b"test")?;
+    }
+    clear_settings(&dir)?;
+    clear_settings(&dir)?;
+    for name in clear {
+        assert!(!dir.join(name).exists());
+    }
+    for name in keep {
+        assert_eq!(fs::read(dir.join(name))?, b"test");
+        fs::remove_file(dir.join(name))?;
+    }
+    fs::remove_dir(dir.join("backups"))?;
+    clear_settings(&dir)?;
+    assert!(!dir.exists());
+    clear_settings(&dir)
+}
+
 pub fn drivers(args: &[String]) -> Result<()> {
+    ensure!(args.len() <= 2, "无效的驱动参数");
     let remove = args[0] == "--remove";
-    let code = elevate(remove, args.get(1).map_or("", String::as_str))?;
+    let target = args.get(1).map_or("", String::as_str);
+    let released = if !remove
+        && let Some(peer) = selected_address(target)
+        && audio::release_stereo(peer)?
+    {
+        Some(peer)
+    } else {
+        None
+    };
+    let result = elevate(remove, target);
+    if !matches!(result, Ok(0 | REPAIR_UNAVAILABLE))
+        && let Some(peer) = released
+    {
+        let _ = audio::resume_stereo(peer);
+    }
+    let code = result?;
     if remove && code == 0 {
         login(Some(false))?;
+        if target == "--purge" {
+            clear_settings(&home())?;
+        }
     }
     std::process::exit(code as i32)
 }
@@ -214,6 +366,99 @@ pub fn warning(s: &str) {
         MessageBoxW(null_mut(), wide(s).as_ptr(), TITLE, MB_ICONWARNING);
     }
 }
+
+// The running copy can be portable. Use the same registered installation
+// as Windows Apps, and never pass through command-line flags such as /S.
+fn uninstall_command(value: &str, icon: &str) -> Result<std::process::Command> {
+    let path = std::path::Path::new(
+        value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value),
+    );
+    let dir = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| anyhow::anyhow!("WinClip 卸载路径无效"))?;
+    ensure!(
+        path.file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Uninstall.exe"))
+            && ["WinClip.exe", "L2HC.exe", "ClipPatch.exe"]
+                .iter()
+                .any(|name| dir.join(name).as_os_str().eq_ignore_ascii_case(icon)),
+        "WinClip 卸载信息不匹配，请检查 Windows 的「已安装的应用」"
+    );
+    Ok(std::process::Command::new(path))
+}
+
+fn registered_uninstaller() -> Result<std::process::Command> {
+    let read = |name: *const u16| -> Result<String> {
+        let mut buf = [0u16; 1024];
+        let mut bytes = size_of_val(&buf) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\L2HCNative"),
+                name,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        ensure!(
+            rc == ERROR_SUCCESS,
+            "未找到 WinClip 的卸载信息，请检查 Windows 的「已安装的应用」"
+        );
+        Ok(String::from_utf16(
+            &buf[..buf.iter().position(|&v| v == 0).unwrap_or(buf.len())],
+        )?)
+    };
+    let cmd = uninstall_command(&read(w!("UninstallString"))?, &read(w!("DisplayIcon"))?)?;
+    ensure!(
+        std::path::Path::new(cmd.get_program()).is_file(),
+        "缺少 WinClip 卸载程序，请先修复安装"
+    );
+    Ok(cmd)
+}
+
+pub fn open_uninstaller() -> Result<()> {
+    // NSIS asks first, then closes the tray. Waiting here would prevent
+    // the tray from processing WM_CLOSE, and cancelling must leave it alive.
+    registered_uninstaller()?
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("无法打开 WinClip 卸载向导，{e}"))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only check of a local installation"]
+fn check_registered_uninstaller_without_launching() {
+    let cmd = registered_uninstaller().unwrap();
+    assert_eq!(cmd.get_args().count(), 0);
+    println!("Uninstall wizard: {:?}", cmd.get_program());
+}
+
+#[test]
+fn only_launch_the_registered_interactive_uninstaller() {
+    let file = r"C:\Apps\测试 目录\Uninstall.exe";
+    for player in ["WinClip.exe", "L2HC.exe", "ClipPatch.exe"] {
+        let icon = format!(r"C:\Apps\测试 目录\{player}");
+        let cmd = uninstall_command(&format!("\"{file}\""), &icon).unwrap();
+        assert_eq!(cmd.get_program(), file);
+        assert_eq!(cmd.get_args().count(), 0);
+    }
+    for bad in [
+        r#""C:\Apps\测试 目录\Uninstall.exe" /S"#,
+        r"C:\Other\Uninstall.exe",
+        r"C:\Apps\测试 目录\WinClip.exe",
+        r"Uninstall.exe",
+        "",
+    ] {
+        assert!(uninstall_command(bad, r"C:\Apps\测试 目录\WinClip.exe").is_err());
+    }
+}
+
 pub fn open(path: &str) -> Result<()> {
     unsafe {
         ensure!(
@@ -228,72 +473,6 @@ pub fn open(path: &str) -> Result<()> {
                 > 32,
             "无法打开 {path}"
         );
-    }
-    Ok(())
-}
-pub fn driver_action(remove: bool) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    let mut target = String::new();
-    if !remove {
-        let output = std::process::Command::new(helper())
-            .arg("targets")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?;
-        let raw = String::from_utf8(output.stdout)?;
-        let ids: Vec<_> = raw
-            .trim()
-            .split('|')
-            .filter(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            .collect();
-        ensure!(
-            !ids.is_empty(),
-            "请在 Windows 中配对并连接 FreeClip 2 后重试。"
-        );
-        let names = ids
-            .iter()
-            .map(|id| format!("FreeClip 2   ·   {id}"))
-            .collect::<Vec<_>>()
-            .join("|");
-        let selected = dashboard::pick(&names);
-        if selected < 0 {
-            return Ok(());
-        }
-        target = ids[selected as usize].to_string();
-    }
-    let question = if remove {
-        "停止播放、恢复 FreeClip 2 的原厂驱动并移除 L2HC 虚拟耳机？"
-    } else {
-        "为 FreeClip 2 安装 L2HC 驱动和虚拟耳机，并配置按需运行的音频连接任务？"
-    };
-    if unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(question).as_ptr(),
-            TITLE,
-            MB_YESNO | MB_DEFBUTTON2,
-        )
-    } != IDYES
-    {
-        return Ok(());
-    }
-    PAUSE.store(true, SeqCst);
-    let start = Instant::now();
-    while *STATUS.lock().unwrap() != "已暂停" {
-        ensure!(
-            start.elapsed() < Duration::from_secs(20),
-            "等待播放停止超时"
-        );
-        sleep(Duration::from_millis(50));
-    }
-    let rc = elevate(remove, &target)?;
-    ensure!(
-        rc == 0 || (!remove && rc == REPAIR_UNAVAILABLE),
-        "驱动操作失败（{rc}），请检查驱动包和本次启动设置。"
-    );
-    if remove {
-        login(Some(false))?;
-    } else {
-        PAUSE.store(false, SeqCst)
     }
     Ok(())
 }
@@ -328,10 +507,116 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         0
     }
 }
+// The authorized helper waits on this thread's mutex, including on crash.
+// Never hold the lease for diagnostics, setup or a second tray invocation.
+struct DriverSession {
+    lease: OwnedHandle,
+    done: OwnedHandle,
+    failed: OwnedHandle,
+}
+impl DriverSession {
+    fn start() -> Result<Self> {
+        let create = |name: &str, mutex: bool| -> Result<OwnedHandle> {
+            let name = wide(&format!(r"Global\WinClip.Driver.{name}"));
+            unsafe {
+                let raw = if mutex {
+                    CreateMutexW(null(), 1, name.as_ptr())
+                } else {
+                    CreateEventW(null(), 1, 0, name.as_ptr())
+                };
+                let err = GetLastError();
+                ensure!(!raw.is_null(), "driver IPC {err}");
+                let handle = OwnedHandle::from_raw_handle(raw);
+                ensure!(err != ERROR_ALREADY_EXISTS, "驱动切换尚未结束");
+                Ok(handle)
+            }
+        };
+        let lease = create("Lease", true)?;
+        let ready = create("Ready", false)?;
+        let done = create("Done", false)?;
+        let failed = create("Failed", false)?;
+        let mut released = None;
+        if let Some(peer) = configured_address() {
+            radio::complete_pending_sink(peer)?;
+            if audio::release_stereo(peer)? {
+                released = Some(peer);
+            }
+        }
+        let result = Self::begin(lease, ready, done, failed);
+        if result.is_err()
+            && let Some(peer) = released
+        {
+            let _ = audio::resume_stereo(peer);
+        }
+        result
+    }
+    fn begin(
+        lease: OwnedHandle,
+        ready: OwnedHandle,
+        done: OwnedHandle,
+        failed: OwnedHandle,
+    ) -> Result<Self> {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = if helper().is_file() {
+            let mut cmd = std::process::Command::new(helper());
+            cmd.arg("run-session");
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(system_tool("schtasks.exe")?);
+            cmd.args(["/Run", "/TN", r"\WinClip-DriverSession-v1"]);
+            cmd
+        };
+        let status = cmd.creation_flags(CREATE_NO_WINDOW).status()?;
+        ensure!(
+            status.success(),
+            "无法启动驱动切换任务，请重新运行 WinClip 安装程序"
+        );
+        let session = Self {
+            lease,
+            done,
+            failed,
+        };
+        let result = session.wait(&ready);
+        if result != WAIT_OBJECT_0 {
+            unsafe {
+                ReleaseMutex(session.lease.as_raw_handle());
+            }
+            anyhow::bail!("无法启用 L2HC 驱动，请检查耳机配对和驱动安装 ({result})");
+        }
+        write_log("Driver session ready");
+        Ok(session)
+    }
+    fn wait(&self, success: &OwnedHandle) -> u32 {
+        let events = [success.as_raw_handle(), self.failed.as_raw_handle()];
+        unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, 30000) }
+    }
+    fn finish(self) -> Result<()> {
+        ensure!(unsafe { ReleaseMutex(self.lease.as_raw_handle()) } != 0);
+        let result = self.wait(&self.done);
+        ensure!(
+            result == WAIT_OBJECT_0,
+            "未能确认 Windows 原厂驱动已恢复 ({result})"
+        );
+        write_log("Driver session ended, Windows A2DP restored");
+        Ok(())
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let background = args.iter().any(|s| s == "--background");
     unsafe {
-        let Some(_lock) = mutex(r"Local\L2HC.Tray")? else {
+        // Wait out a previous tray's A2DP handoff instead of sending SHOW
+        // to its stopped event loop.
+        const RESTORING: &str = r"Local\WinClip.RestoringAudio";
+        let start = Instant::now();
+        let _lock = loop {
+            if let Some(lock) = mutex(r"Local\L2HC.Tray")? {
+                break lock;
+            }
+            if mutex(RESTORING)?.is_none() && start.elapsed() < Duration::from_secs(30) {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
             let h = FindWindowW(CLASS, null());
             if !h.is_null() && !background {
                 PostMessageW(h, SHOW, 0, 0);
@@ -348,8 +633,18 @@ pub fn run(args: &[String]) -> Result<()> {
         {
             THEME.store(t, SeqCst)
         }
-        // Allow an update to restart a disconnected player without starting audio.
-        PAUSE.store(args.iter().any(|s| s == "--paused"), SeqCst);
+        let drivers = DriverSession::start().inspect_err(|e| {
+            if !background {
+                warning(&format!("{e:#}"));
+            }
+        })?;
+        {
+            let _com = audio::Com::new()?;
+            if let Err(e) = audio::session_output(true) {
+                write_log(&format!("Enable audio output: {e:#}"));
+            }
+        }
+        *connection() = Connection::new();
         dashboard::init();
         let inst = GetModuleHandleW(null());
         let wc = WNDCLASSW {
@@ -378,6 +673,8 @@ pub fn run(args: &[String]) -> Result<()> {
         ensure!(!hwnd.is_null() && icon(hwnd, NIM_ADD), "tray icon");
         TRAY.store(hwnd, SeqCst);
         SetTimer(hwnd, 1, 500, None);
+        update::check(false);
+        let bluetooth = thread::spawn(radio::monitor);
         let worker = thread::spawn(|| {
             if let Err(e) = watch(0) {
                 log(&format!("播放失败 {e}"))
@@ -392,14 +689,40 @@ pub fn run(args: &[String]) -> Result<()> {
             dashboard::show(false);
         }
         dashboard::exec();
+        let _restoring = mutex(RESTORING).ok();
         STOP.store(true, SeqCst);
         TRAY.store(null_mut(), SeqCst);
         KillTimer(hwnd, 1);
         icon(hwnd, NIM_DELETE);
         worker.join().unwrap();
+        let _ = bluetooth.join();
         let _ = recovery.join();
+        // Qt owns the main thread's COM apartment by this point.
+        if let Ok(Err(e)) = thread::spawn(|| {
+            let _com = audio::Com::new()?;
+            audio::session_output(false)
+        })
+        .join()
+        {
+            write_log(&format!("Hide audio output: {e:#}"));
+        }
+        let online = {
+            let state = connection();
+            state.online == Some(true) && state.disconnect.is_none() && state.requested
+        };
+        let peer =
+            radio::installed_peer().filter(|&peer| online && radio::connected(peer) == Some(true));
+        let restored = drivers.finish();
+        if restored.is_ok()
+            && let Some(peer) = peer
+            && let Ok(Err(e)) = thread::spawn(move || audio::resume_stereo(peer)).join()
+        {
+            write_log(&format!(
+                "Stock driver started, stereo output not confirmed: {e:#}"
+            ));
+        }
         DestroyWindow(hwnd);
         dashboard::shutdown();
-        Ok(())
+        restored.inspect_err(|e| warning(&format!("{e:#}")))
     }
 }

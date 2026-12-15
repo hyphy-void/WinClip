@@ -18,6 +18,18 @@ constexpr wchar_t name[] = L"L2HC-AudioRepair-v1";
 constexpr wchar_t description[] = L"L2HC player: restore the missing virtual audio output on demand.";
 constexpr wchar_t arguments[] = LR"(/restart-device /deviceid "ROOT\L2hcAudio" /class MEDIA)";
 
+struct Action {
+    wstring directory;
+    bool session;
+    wstring executable() const {
+        return directory + (session ? L"\\l2hc-install.exe" : L"\\pnputil.exe");
+    }
+    const wchar_t *args() const { return session ? L"driver-session" : arguments; }
+    const wchar_t *label() const {
+        return session ? L"WinClip: switch the configured headset while the player runs." : description;
+    }
+};
+
 void check(HRESULT hr) {
     if (FAILED(hr))
         _com_issue_error(hr);
@@ -57,12 +69,12 @@ wstring desktopSid(const wstring &admin) {
 }
 
 ComPtr<ITaskDefinition> definition(ITaskService *service, const wstring &user,
-                                   const wstring &directory) {
+                                   const Action &spec) {
     ComPtr<ITaskDefinition> task;
     check(service->NewTask(0, &task));
     ComPtr<IRegistrationInfo> info;
     check(task->get_RegistrationInfo(&info));
-    check(info->put_Description(_bstr_t(description)));
+    check(info->put_Description(_bstr_t(spec.label())));
     ComPtr<IPrincipal> principal;
     check(task->get_Principal(&principal));
     check(principal->put_UserId(_bstr_t(user.c_str())));
@@ -74,27 +86,27 @@ ComPtr<ITaskDefinition> definition(ITaskService *service, const wstring &user,
     check(settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE));
     check(settings->put_StopIfGoingOnBatteries(VARIANT_FALSE));
     check(settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW));
-    check(settings->put_ExecutionTimeLimit(_bstr_t(L"PT1M")));
+    check(settings->put_ExecutionTimeLimit(_bstr_t(spec.session ? L"PT0S" : L"PT1M")));
     ComPtr<IActionCollection> actions;
     check(task->get_Actions(&actions));
     ComPtr<IAction> action;
     check(actions->Create(TASK_ACTION_EXEC, &action));
     ComPtr<IExecAction> exec;
     check(action.As(&exec));
-    check(exec->put_Path(_bstr_t((directory + L"\\pnputil.exe").c_str())));
-    check(exec->put_Arguments(_bstr_t(arguments)));
-    check(exec->put_WorkingDirectory(_bstr_t(directory.c_str())));
+    check(exec->put_Path(_bstr_t(spec.executable().c_str())));
+    check(exec->put_Arguments(_bstr_t(spec.args())));
+    check(exec->put_WorkingDirectory(_bstr_t(spec.directory.c_str())));
     return task;
 }
 
 // Recognize both the original manually registered task and the packaged one.
 // Never run, replace or delete an unrelated task with a colliding name.
-bool matches(ITaskDefinition *task, const wstring &directory) {
+bool matches(ITaskDefinition *task, const Action &spec) {
     ComPtr<IRegistrationInfo> info;
     check(task->get_RegistrationInfo(&info));
     _bstr_t label;
     check(info->get_Description(label.GetAddress()));
-    if (label != _bstr_t(description))
+    if (label != _bstr_t(spec.label()))
         return false;
     ComPtr<ITriggerCollection> triggers;
     check(task->get_Triggers(&triggers));
@@ -116,13 +128,13 @@ bool matches(ITaskDefinition *task, const wstring &directory) {
     check(exec->get_Path(path.GetAddress()));
     check(exec->get_Arguments(args.GetAddress()));
     check(exec->get_WorkingDirectory(working.GetAddress()));
-    return path.length() && working.length() && args == _bstr_t(arguments) &&
-           !_wcsicmp(path, (directory + L"\\pnputil.exe").c_str()) &&
-           !_wcsicmp(working, directory.c_str());
+    return path.length() && working.length() && args == _bstr_t(spec.args()) &&
+           !_wcsicmp(path, spec.executable().c_str()) &&
+           !_wcsicmp(working, spec.directory.c_str());
 }
 } // namespace
 
-HRESULT repairTask(RepairTask operation) try {
+HRESULT repairTask(RepairTask operation, const wchar_t *sessionDirectory) try {
     Apartment apartment;
     ComPtr<ITaskService> service;
     check(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
@@ -135,7 +147,8 @@ HRESULT repairTask(RepairTask operation) try {
     const auto size = GetSystemDirectoryW(path, ARRAYSIZE(path));
     if (!size || size >= ARRAYSIZE(path))
         return E_FAIL;
-    const _bstr_t taskName(name);
+    const Action spec{sessionDirectory ? sessionDirectory : path, sessionDirectory != nullptr};
+    const _bstr_t taskName(spec.session ? L"WinClip-DriverSession-v1" : name);
     ComPtr<IRegisteredTask> existing;
     if (operation != RepairTask::Validate) {
         const HRESULT hr = root->GetTask(taskName, &existing);
@@ -146,7 +159,7 @@ HRESULT repairTask(RepairTask operation) try {
             check(hr);
             ComPtr<ITaskDefinition> current;
             check(existing->get_Definition(&current));
-            if (!matches(current.Get(), path))
+            if (!matches(current.Get(), spec))
                 return operation == RepairTask::Remove ? S_FALSE : HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
             if (operation == RepairTask::Remove)
                 return root->DeleteTask(taskName, 0);
@@ -166,16 +179,16 @@ HRESULT repairTask(RepairTask operation) try {
     }
     const auto user = userSid(GetCurrentProcess());
     const auto acl = L"O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;" + desktopSid(user) + L")";
-    auto task = definition(service.Get(), user, path);
+    auto task = definition(service.Get(), user, spec);
     LONG flags = (existing ? TASK_UPDATE : TASK_CREATE) | TASK_DONT_ADD_PRINCIPAL_ACE;
     if (operation == RepairTask::Validate) {
-        if (!matches(task.Get(), path))
+        if (!matches(task.Get(), spec))
             return E_UNEXPECTED;
         ComPtr<ITriggerCollection> triggers;
         check(task->get_Triggers(&triggers));
         ComPtr<ITrigger> trigger;
         check(triggers->Create(TASK_TRIGGER_LOGON, &trigger));
-        if (matches(task.Get(), path))
+        if (matches(task.Get(), spec))
             return E_UNEXPECTED;
         check(triggers->Clear());
         flags = TASK_VALIDATE_ONLY;

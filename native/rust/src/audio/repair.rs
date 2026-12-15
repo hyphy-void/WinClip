@@ -21,6 +21,12 @@ pub enum Action {
 // Keep the ordinary connection controls available even while PnP briefly
 // withdraws the device instance. Only the supervisor can request a restart.
 static WAITING_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+pub fn waiting() -> bool {
+    WAITING_SINCE
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+}
 pub fn stalled() -> bool {
     WAITING_SINCE
         .lock()
@@ -110,6 +116,9 @@ impl AutoRepair {
     }
 
     pub fn probe(&mut self) -> Result<()> {
+        if crate::home().join("winclip-hidden-output").is_file() {
+            session_output(true)?;
+        }
         let result = ready();
         if result.is_ok() {
             if let Some((level, muted)) = self.volume {
@@ -123,19 +132,13 @@ impl AutoRepair {
                 ));
             }
             self.recovered();
-        } else if !self.attempted
-            && !crate::PAUSE.load(crate::SeqCst)
-            && !crate::STOP.load(crate::SeqCst)
-        {
+        } else if !self.attempted && !crate::paused() && !crate::STOP.load(crate::SeqCst) {
             let target = restart_target();
             let now = Instant::now();
             if target.is_some() {
                 WAITING_SINCE.lock().unwrap().get_or_insert(now);
             }
-            if crate::PAUSE.load(crate::SeqCst)
-                || crate::STOP.load(crate::SeqCst)
-                || !self.due(now, target)
-            {
+            if crate::paused() || crate::STOP.load(crate::SeqCst) || !self.due(now, target) {
                 return result;
             }
             match request_restart() {

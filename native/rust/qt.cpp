@@ -510,9 +510,4 @@ bool qt_capture_choices(QComboBox* box,const char* path){
     box->hidePopup();
     return ok;
 }
-int qt_pick(const char* entries){
-    auto list=QString::fromUtf8(entries).split('|');bool ok=false;
-    auto choice=QInputDialog::getItem(nullptr,"选择耳机","仅为以下耳机启用 L2HC",list,0,false,&ok);
-    return ok?list.indexOf(choice):-1;
-}
 }
