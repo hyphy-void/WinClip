@@ -22,12 +22,12 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 
 推送到 `main` 后，Windows 工作流通过检查才会刷新 [shared-rolling 预发布](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)，说明来自 [docs/shared-rolling.md](docs/shared-rolling.md)。工作流检查当前主分支，跳过过期提交。只更新无附件的源码预发布，不改变 Latest。GitHub 自动生成源码压缩包。两项 USB 编号获批并完成候选包验收前，请勿上传私测二进制。
 
-`shared-usb` 在单独的 GitHub 托管 Windows 运行器上用 CPython 3.14 和 VS 2022 构建完整的 NSIS 安装器。PR、主分支、版本标签和手动构建都会执行检查。该任务只读仓库，用 7-Zip 解包核对程序和声明，不安装程序、不连接设备、不调用签名服务，也不上传共享版产物。要在新的工作目录中复现，请安装上述依赖，确保 `7z.exe` 在 PATH 中，在 PowerShell 7.4+ 中执行以下命令。使用 VS 2026 时把生成器改成 `Visual Studio 18 2026`。
+`shared-usb` 在单独的 GitHub 托管 Windows 运行器上用 CPython 3.14 和 VS 2026 构建完整的 NSIS 安装器。PR、主分支、版本标签和手动构建都会执行检查。该任务只读仓库，用 7-Zip 解包核对程序和声明，不安装程序、不连接设备、不调用签名服务，也不上传共享版产物。要在新的工作目录中复现，请安装上述依赖，确保 `7z.exe` 在 PATH 中，在 PowerShell 7.4+ 中执行以下命令。使用 VS 2022 时把生成器改成 `Visual Studio 17 2022`。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$env:CMAKE_GENERATOR = 'Visual Studio 17 2022'
+$env:CMAKE_GENERATOR = 'Visual Studio 18 2026'
 $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
 & tests/usb-ids.ps1
 .\setup.cmd
