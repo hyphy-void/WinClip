@@ -9,7 +9,7 @@
 
 ## 申请记录
 
-1. [设备源码](https://github.com/hyphy-void/WinClip/tree/c212e19ede0057a2b3b639ef02002ed74942f630840c40b22e943a39292c01e4/player)和同一提交的 MIT 许可已公开。提交前核对了上游目录和待审申请，在本地运行了上游的 Python 校验器。
+1. [设备源码](https://github.com/hyphy-void/WinClip/tree/928f4b5201cce4dacc561b15218eac08a1f2e937eb2485e61851849b0f1e4a44/player)和同一提交的 MIT 许可已公开。提交前核对了上游目录和待审申请，在本地运行了上游的 Python 校验器。
 2. 对外提交仅包含 [org/WinClip/index.md](org/WinClip/index.md)、[1209/4C36/index.md](1209/4C36/index.md) 和 [1209/4C37/index.md](1209/4C37/index.md)。两项编号分别用于不同设备的原因见[申请说明](proposal.md)。
 3. 等待维护者确认后，核对[当前 PID 列表](https://pid.codes/1209/)、授权主体、适用范围及两款产品的对应关系。候选构建校验格式、保留范围与冲突，无法验证持有权。
 
