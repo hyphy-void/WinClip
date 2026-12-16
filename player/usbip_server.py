@@ -30,21 +30,39 @@ class Stall(Exception):
     """A device callback can reject an unsupported request with a USB stall."""
 
 
+@dataclass
+class IsoPackets:
+    """IN packet boundaries from a physical USB pipe. None means a lost packet."""
+
+    packets: tuple[bytes | None, ...]
+
+
 class Device:
     """Implement transfer and delegate standard control requests to this class."""
 
     def __init__(self, device: bytes, config: bytes, strings, *, speed=2):
+        # Physical isochronous pipes need multiple URBs scheduled in advance.
+        # A software-clocked endpoint instead handles a single URB at a time.
+        self.pipeline = {}
         if len(device) != 18 or device[:2] != b"\x12\x01" or device[17] != 1:
             raise ValueError("Expected a single-configuration USB device")
+        self.device = device
+        self.speed = speed
+        self._descriptors = {0x100: device, 0x300: b"\x04\x03\x09\x04"}
+        for i, text in enumerate(strings, 1):
+            raw = text.encode("utf-16-le")
+            self._descriptors[0x300 + i] = bytes([len(raw) + 2, 3]) + raw
+        self._configure(config)
+
+    def _configure(self, config):
+        """Resolve available alternate settings before exporting the device."""
         if (
             len(config) < 9
             or config[:2] != b"\x09\x02"
             or int.from_bytes(config[2:4], "little") != len(config)
         ):
             raise ValueError("Invalid configuration descriptor")
-        self.device = device
         self.config = config
-        self.speed = speed
         self._configuration = config[5]
         self._alts = set()
         self._selected = {}
@@ -64,10 +82,7 @@ class Device:
             pos += size
         if len(self._interfaces) != 4 * config[4]:
             raise ValueError("Unexpected interface count")
-        self._descriptors = {0x100: device, 0x200: config, 0x300: b"\x04\x03\x09\x04"}
-        for i, text in enumerate(strings, 1):
-            raw = text.encode("utf-16-le")
-            self._descriptors[0x300 + i] = bytes([len(raw) + 2, 3]) + raw
+        self._descriptors[0x200] = config
 
     def record(self, busid, bus, dev):
         vendor, product, release = struct.unpack_from("<HHH", self.device, 8)
@@ -111,11 +126,11 @@ class Device:
 
     async def transfer(
         self, endpoint: int, length: int, data: bytes, iso: tuple[int, ...]
-    ) -> bytes:
+    ) -> bytes | IsoPackets:
         """The endpoint includes its direction bit. ISO data is compact.
 
-        Callbacks run in order on each endpoint. Return b'' to acknowledge OUT,
-        or up to length bytes on IN. Cancellation means unlink or disconnect.
+        Return b'' to acknowledge OUT, up to length bytes on IN, or individual
+        ISO IN packets. Cancellation means unlink or disconnect.
         """
         raise Stall
 
@@ -165,6 +180,7 @@ class _Transfer:
 
     async def execute(self, device):
         status = 0
+        frames = None
         try:
             if self.ep:
                 sizes = tuple(n for _, n in self.packets)
@@ -173,10 +189,24 @@ class _Transfer:
                 )
             else:
                 result = await device.control(self.setup, self.data)
-            payload = result[: self.length] if self.incoming else b""
+            if isinstance(result, IsoPackets):
+                frames = result.packets
+                if (
+                    not self.incoming
+                    or not self.packets
+                    or len(frames) != len(self.packets)
+                    or any(
+                        buf and len(buf) > n
+                        for buf, (_, n) in zip(frames, self.packets, strict=True)
+                    )
+                ):
+                    raise Stall
+                payload = b"".join(buf or b"" for buf in frames)
+            else:
+                payload = result[: self.length] if self.incoming else b""
             actual = len(payload) if self.incoming else self.length
         except Stall:
-            status, actual, payload = -32, 0, b""
+            status, actual, payload, frames = -32, 0, b"", None
         # OUT replies carry descriptors only. IN payloads precede descriptors,
         # without the gaps of the client's original transfer buffer.
         count = len(self.packets)
@@ -188,13 +218,14 @@ class _Transfer:
                 actual,
                 self.frame if count else 0,
                 count,
-                count if status else 0,
+                count if status else (frames.count(None) if frames else 0),
             )
         )
         reply.extend(payload)
-        for offset, size in self.packets:
-            used = min(actual, size)
-            reply.extend(ISO.pack(offset, size, used, status))
+        for i, (offset, size) in enumerate(self.packets):
+            used = len(frames[i] or b"") if frames else min(actual, size)
+            packet_status = -84 if frames and frames[i] is None else status
+            reply.extend(ISO.pack(offset, size, used, packet_status))
             actual -= used
         return reply
 
@@ -229,7 +260,11 @@ async def _serve(device, peer, devid):
     locks = {}
 
     async def submit(urb):
-        async with locks.setdefault(urb.endpoint, asyncio.Lock()):
+        if urb.endpoint not in locks:
+            locks[urb.endpoint] = asyncio.Semaphore(
+                device.pipeline.get(urb.endpoint, 1)
+            )
+        async with locks[urb.endpoint]:
             result = await urb.execute(device)
             # Commit the reply under the send lock so UNLINK can never
             # interrupt a partial write, or suppress a committed completion.

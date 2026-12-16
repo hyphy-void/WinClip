@@ -83,8 +83,21 @@ async def forward(conn, stream, src, dst, endpoint=None):
         send(pending)
         peak = max(peak, pending)
         packets += 1
-    await asyncio.sleep(0.15)
-    print(f"Sent {packets} packets, peak ACL pending {peak}, remaining {acl.pending}")
+    # The final batch can take longer than 150 ms while Windows reconnects
+    # other devices. A completion can wake drain() and refill all six slots
+    # in the same callback. Recheck the queue before closing the stream.
+    try:
+        async with asyncio.timeout(2):
+            while acl.pending:
+                await acl.drain(conn.handle)
+            if conn.handle not in conn.device.connections:
+                raise RuntimeError("Bluetooth disconnected during ACL drain")
+    except TimeoutError as exc:
+        raise RuntimeError(f"ACL drain timed out: {acl.pending} pending") from exc
+    finally:
+        print(
+            f"Sent {packets} packets, peak ACL pending {peak}, remaining {acl.pending}"
+        )
 
 
 async def stream_audio(peer, rate, src, dst, shared=False):
@@ -142,5 +155,6 @@ def main():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR)
+    logging.getLogger("usb_voice").setLevel(logging.WARNING)
     with redirect_stdout(sys.stderr):
         main()

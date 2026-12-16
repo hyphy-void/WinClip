@@ -138,6 +138,8 @@ const SETTINGS: i32 = 15;
 const QUIT: i32 = 16;
 const AUTO_UPDATE: i32 = 17;
 const SOUND: i32 = 18;
+const CALLS: i32 = 19;
+const CANDIDATE: bool = option_env!("WINCLIP_AUDIO_USB_ID").is_some();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -167,6 +169,7 @@ fn usb_control(s: &Connection, streaming: bool) -> (Control, &'static str) {
         (true, _, true) => (Control::Disconnect, "停止镜像"),
         (true, _, false) => (Control::Cancel, "取消连接"),
         (false, true, _) => (Control::Busy, "正在恢复…"),
+        (false, false, _) if s.calls == Calls::Windows => (Control::Bluetooth, "返回 L2HC"),
         (false, false, _) => (Control::Bluetooth, "连接耳机"),
     }
 }
@@ -205,7 +208,9 @@ fn confirm_usb() -> bool {
         .encode_utf16()
         .chain([0])
         .collect();
-    let title = if SHARED_USB {
+    let title = if SHARED_USB && CANDIDATE {
+        w!("WinClip · 蓝牙共享候选版")
+    } else if SHARED_USB {
         w!("WinClip · 蓝牙共享实验版")
     } else {
         w!("WinClip · 用户态镜像")
@@ -467,6 +472,7 @@ struct Dashboard {
     battery: [Widget; 2],
     profile: Widget,
     connect: Widget,
+    calls: Option<Widget>,
     action: Cell<Action>,
     control: Cell<Control>,
     volume: Volume,
@@ -502,7 +508,9 @@ impl Dashboard {
         let brand = header.nested(true, 0, 0);
         brand.label("WinClip", "brand");
         brand.label(
-            if SHARED_USB {
+            if SHARED_USB && CANDIDATE {
+                "L2HC · 蓝牙共享候选版"
+            } else if SHARED_USB {
                 "L2HC · 蓝牙共享实验版"
             } else if USER_MODE {
                 "L2HC · 用户态镜像"
@@ -529,6 +537,7 @@ impl Dashboard {
         left.space(4);
         let controls = left.nested(false, 8, 0);
         let connect = controls.button("", "connect", CONNECT);
+        let calls = SHARED_USB.then(|| controls.button("切换到通话", "", CALLS));
         controls.space(0);
         row.add(widget(5, "", "", 0), 0, 0);
         let volume = Volume::new(hero, true);
@@ -644,6 +653,7 @@ impl Dashboard {
             battery,
             profile,
             connect,
+            calls,
             action: Cell::new(Action::Configure),
             control: Cell::new(Control::Busy),
             volume,
@@ -779,6 +789,15 @@ impl Dashboard {
         self.quick_state
             .text(&compact_status.replace("   ·   ", "  ·  "));
         let connected = data.streaming && !paused;
+        if let Some(button) = self.calls {
+            let disabled = connection().calls == Calls::Disabled;
+            button.text(if disabled {
+                "声音设置"
+            } else {
+                "切换到通话"
+            });
+            button.set("visible", i32::from(connected || disabled));
+        }
         let power = data.power.filter(|_| connected && !USER_MODE);
         let percent = power.map_or_else(String::new, |v| format!("{v}%"));
         for [icon, label] in [self.battery, self.quick_power] {
@@ -802,9 +821,15 @@ impl Dashboard {
                 );
             }
         }
-        self.profile.text(&profile());
+        if SHARED_USB && connection().calls == Calls::Windows {
+            self.profile
+                .text("在通话应用中选择 FreeClip 2 耳机和麦克风");
+        } else {
+            self.profile.text(&profile());
+        }
         let action = match data.action {
             Action::Enable => "打开声音设置",
+            Action::Configure if SHARED_USB => "恢复蓝牙",
             Action::Configure if USER_MODE => "查看恢复方法",
             Action::Configure => "配置设备",
             _ => label,
@@ -973,6 +998,11 @@ impl Dashboard {
                 unsafe { qt_show(self.quick.0, 0) };
                 match self.action.get() {
                     Action::Enable => tray::open("ms-settings:sound")?,
+                    Action::Configure if SHARED_USB => {
+                        if home().join("restore.json").exists() {
+                            connection().request_restore();
+                        }
+                    }
                     Action::Configure => {
                         self.show(false);
                         self.page(true)
@@ -1029,6 +1059,25 @@ impl Dashboard {
             }
             BT => tray::open("ms-settings:bluetooth")?,
             SOUND if SHARED_USB => tray::open("ms-settings:sound")?,
+            CALLS if SHARED_USB && connection().calls == Calls::Disabled => {
+                tray::open("ms-settings:sound")?
+            }
+            CALLS if SHARED_USB && STREAMING.load(SeqCst) => {
+                use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+                if unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        w!(
+                            "请先暂停播放。WinClip 将停止 L2HC 并恢复 Windows 蓝牙，其他蓝牙设备会短暂断开。\n\n恢复后在通话应用中选择 FreeClip 2 作为扬声器和麦克风。通话结束后可点「返回 L2HC」。继续吗？"
+                        ),
+                        w!("切换到 Windows 通话"),
+                        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2 | MB_TASKMODAL,
+                    )
+                } == IDYES
+                {
+                    connection().hand_off();
+                }
+            }
             LOG => tray::open(&home().join("rust.log").to_string_lossy())?,
             UNINSTALL if !USER_MODE => tray::open_uninstaller()?,
             UPDATE if !USER_MODE => update::check(true),
@@ -1112,17 +1161,33 @@ fn stream_status() -> Option<String> {
 }
 
 fn usb_status() -> (Action, String) {
-    let (requested, busy, idle) = {
+    let (requested, busy, idle, calls) = {
         let s = connection();
-        (s.requested, s.busy, s.idle)
+        (s.requested, s.busy, s.idle, s.calls)
     };
     // The recovery record is present throughout a normal WinUSB session.
     let status = if requested {
         stream_status().unwrap_or_else(|| "正在连接耳机…".into())
+    } else if busy && calls == Calls::Switching {
+        "正在恢复通话设备…".into()
     } else if busy {
         "正在恢复蓝牙…".into()
     } else if home().join("restore.json").exists() {
-        return (Action::Configure, "待恢复蓝牙，请查看设置".into());
+        return (
+            Action::Configure,
+            if SHARED_USB {
+                "上次连接中断，请恢复蓝牙"
+            } else {
+                "待恢复蓝牙，请查看设置"
+            }
+            .into(),
+        );
+    } else if calls == Calls::Windows {
+        "已切换到 Windows 通话".into()
+    } else if calls == Calls::Disabled {
+        "Windows 已禁用耳机麦克风".into()
+    } else if calls == Calls::Unavailable {
+        "通话设备未就绪，请检查蓝牙".into()
     } else if idle == Idle::Failed {
         "连接失败，请查看日志".into()
     } else {

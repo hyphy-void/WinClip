@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     io::Read,
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     process::{ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError},
 };
@@ -18,6 +18,9 @@ fn command() -> Result<Command> {
     let log = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
+        // Keep the bridge and the Rust footer together. While stderr is
+        // inherited, allow readers and writers but defer rename/rotation.
+        .share_mode(0x01 | 0x02)
         .open(home().join("rust.log"))?;
     let mut command = Command::new(path);
     if SHARED_USB {
@@ -35,6 +38,17 @@ pub fn maintenance(option: &str) -> Result<()> {
         .status()?;
     ensure!(status.success(), "WinUSB {option} failed: {status}");
     write_log(&format!("WinUSB {option} OK"));
+    Ok(())
+}
+
+pub fn windows_calls() -> Result<()> {
+    ensure!(
+        SHARED_USB && !home().join("restore.json").try_exists()?,
+        "请先恢复 Windows 蓝牙"
+    );
+    let peer = audio::calls::freeclip()?;
+    audio::calls::wait(peer)?;
+    write_log("Windows FreeClip render and call input endpoints active");
     Ok(())
 }
 
@@ -122,8 +136,30 @@ pub fn with_link(
 // launch, on an unsolicited connection or as a retry after a denied prompt.
 pub fn watch(limit: u64) -> Result<()> {
     while !STOP.load(SeqCst) {
+        if connection().restore_requested {
+            let result = maintenance("--restore");
+            {
+                let mut state = connection();
+                state.restore_requested = false;
+                state.busy = false;
+                state.idle = if result.is_ok() {
+                    Idle::Waiting
+                } else {
+                    Idle::Failed
+                };
+            }
+            if let Err(error) = result {
+                write_log(&format!("Bluetooth recovery: {error:#}"));
+                tray::warning("无法恢复蓝牙。请检查是否已有播放器在运行，并查看日志。");
+            }
+            tray::refresh();
+            continue;
+        }
         let current = {
             let mut state = connection();
+            if state.restore_requested {
+                continue;
+            }
             let attempt = state.attempt();
             state.busy = attempt.is_some();
             attempt
@@ -133,6 +169,22 @@ pub fn watch(limit: u64) -> Result<()> {
             continue;
         };
         let result = session(attempt, limit);
+        // Holding the connection lock while waiting for PnP would freeze Qt.
+        let switching = connection().calls == Calls::Switching;
+        if switching && !STOP.load(SeqCst) {
+            let calls = windows_calls();
+            connection().calls = match calls {
+                Ok(()) => Calls::Windows,
+                Err(e) => {
+                    write_log(&format!("Windows call handoff: {e:#}"));
+                    if e.is::<audio::calls::DisabledMicrophone>() {
+                        Calls::Disabled
+                    } else {
+                        Calls::Unavailable
+                    }
+                }
+            };
+        }
         {
             let mut state = connection();
             state.busy = false;
@@ -157,6 +209,39 @@ pub fn watch(limit: u64) -> Result<()> {
         tray::refresh();
     }
     Ok(())
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+fn recovery_and_streaming_are_mutually_exclusive() {
+    let mut state = Connection::new();
+    state.request(true);
+    state.request_restore();
+    assert!(!state.restore_requested);
+    state.request(false);
+    state.request_restore();
+    state.request(true);
+    assert!(state.busy && state.restore_requested && state.attempt().is_none());
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+fn handoff_waits_for_worker_and_prevents_early_reconnect() {
+    let mut state = Connection::new();
+    state.hand_off();
+    assert_eq!(state.calls, Calls::Off);
+    state.request(true);
+    state.busy = true;
+    let previous = state.attempt().unwrap();
+    state.hand_off();
+    state.request(true);
+    assert!(state.attempt().is_none());
+    assert_eq!(state.calls, Calls::Switching);
+    state.calls = Calls::Windows;
+    state.busy = false;
+    state.request(true);
+    assert_eq!(state.calls, Calls::Off);
+    assert!(!previous.compatible(state.attempt().unwrap()));
 }
 
 #[test]

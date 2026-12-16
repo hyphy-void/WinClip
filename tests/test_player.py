@@ -99,6 +99,12 @@ class BridgeTests(unittest.TestCase):
     def test_desktop_handshake_and_eof(self):
         sent = []
 
+        async def complete(handle):
+            self.assertEqual(handle, self.conn.handle)
+            self.acl.pending -= 3
+
+        self.acl.drain = AsyncMock(side_effect=complete)
+
         def send(data):
             self.stream.start.assert_awaited_once()
             self.assertEqual(self.dst.getvalue()[:2], struct.pack("<H", 895))
@@ -114,9 +120,17 @@ class BridgeTests(unittest.TestCase):
         ):
             asyncio.run(bridge.stream_audio("peer", 96000, self.src, self.dst))
         self.assertEqual(sent, self.packets)
+        self.assertEqual(self.acl.drain.await_count, 2)
+        self.assertEqual(self.acl.pending, 0)
         self.assertEqual(self.dst.getvalue(), struct.pack("<HHH", 895, 3, 6))
         self.stream.stop.assert_awaited_once()
         self.stream.close.assert_awaited_once()
+
+    def test_stalled_final_packets_are_reported(self):
+        self.acl.pending = 3
+        self.acl.drain = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaisesRegex(RuntimeError, "ACL drain timed out: 3 pending"):
+            asyncio.run(bridge.forward(self.conn, self.stream, self.src, self.dst))
 
     def test_invalid_packets(self):
         self.assertIsNone(bridge.read_packet(io.BytesIO(), 895))

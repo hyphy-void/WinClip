@@ -52,6 +52,19 @@ jobs:
           & "$wdk/bin/10.0.26100.0/x64/apivalidator.exe" '-DriverPackagePath:build/native/bth/package;build/audio/package' "-SupportedApiXmlFiles:$wdk/build/10.0.26100.0/universalDDIs/x64/UniversalDDIs.xml"
       - name: Test Rust, C++ and package WinClip
         run: ./native/rust/build.ps1
+      - name: Test shared Bluetooth without attaching devices
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & tests/usb-ids.ps1
+          python -m pip install bumble==0.0.236 libusb1==3.4.0
+          python -m unittest discover -s tests -p 'test_usb*.py'
+          python tests/test_shared_radio.py
+          $qt = "$PWD\build\qt\6.10.2\msvc2022_64"
+          $env:Path = "$qt\bin;$env:Path"
+          $env:QT_PLUGIN_PATH = "$qt\plugins"
+          $sdk = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          $env:L2HC_RC = (Get-Item "$sdk\bin\10.0.26100.0\x64\rc.exe").FullName
+          cargo test --manifest-path native/rust/Cargo.toml --locked --release --features shared-usb
       - name: Verify a fresh installation and generate checksums
         run: |
           & tests/install.ps1 -Installer build/rust/WinClip-Setup.exe

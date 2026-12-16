@@ -1,8 +1,8 @@
 """Bluetooth HCI USB transport for the local USB/IP device (Core Vol 4, Part B).
 
 The shared controller supplies complete H4 packets on this asyncio loop.
-The USB endpoint determines the packet type on the Windows side. The SCO
-interface is present for BTHUSB enumeration only. Voice traffic is unsupported.
+The USB endpoint determines the packet type on the Windows side. Synchronous
+voice uses a separate physical USB interface when both directions are usable.
 """
 
 import asyncio
@@ -10,17 +10,23 @@ import logging
 import struct
 from collections.abc import Callable
 
+import usb1
+
 if __package__:
-    from .usbip_server import Device, Stall
+    from .usb_ids import BLUETOOTH
+    from .usb_voice import SCO_IN, SCO_OUT, SIZES, Voice
+    from .usbip_server import Device, IsoPackets, Stall
 else:
-    from usbip_server import Device, Stall
+    from usb_ids import BLUETOOTH
+    from usb_voice import SCO_IN, SCO_OUT, SIZES, Voice
+    from usbip_server import Device, IsoPackets, Stall
 
 
 LOG = logging.getLogger(__name__)
 # https://pid.codes/1209/0001/ is non-unique and for private testing only.
 # Replace with an allocated ID before distributing a device. Use
 # Windows' USB\Class_E0&SubClass_01&Prot_01 match, not the physical radio ID.
-VID, PID = 0x1209, 0x0001
+VID, PID = BLUETOOTH
 EVENT_IN, ACL_IN, ACL_OUT = 0x81, 0x82, 0x02
 # fmt: off
 DEVICE = struct.pack(
@@ -33,20 +39,20 @@ HCI = bytes([
     7, 5, ACL_IN, 2, 64, 0, 0,
     7, 5, ACL_OUT, 2, 64, 0, 0,
 ])
-SCO = b"".join(
+SCO = tuple(
     bytes([
         9, 4, 1, alt, 2, 0xE0, 1, 1, 0,
-        7, 5, 0x83, 1, size, 0, 1,
-        7, 5, 0x03, 1, size, 0, 1,
+        7, 5, SCO_IN, 1, size, 0, 1,
+        7, 5, SCO_OUT, 1, size, 0, 1,
     ])
-    for alt, size in enumerate((0, 9, 17, 25, 33, 49))
+    for alt, size in enumerate(SIZES)
 )
 # fmt: on
-CONFIG = (
-    struct.pack("<BBHBBBBB", 9, 2, 9 + len(HCI) + len(SCO), 2, 1, 0, 0x80, 50)
-    + HCI
-    + SCO
-)
+
+
+def _configuration(alternates):
+    body = HCI + SCO[0] + b"".join(SCO[n] for n in sorted(alternates))
+    return struct.pack("<BBHBBBBB", 9, 2, 9 + len(body), 2, 1, 0, 0x80, 50) + body
 
 
 class _Input:
@@ -71,13 +77,34 @@ class BluetoothDevice(Device):
     def __init__(self, send: Callable[[bytes], None]):
         super().__init__(
             DEVICE,
-            CONFIG,
+            _configuration(range(1, 6)),
             ["WinClip", "WinClip Bluetooth HCI", "WinClipHCI01"],
             speed=2,
         )
         self.send = send
+        self.pipeline = {SCO_IN: 8, SCO_OUT: 8}
         self.inputs = {EVENT_IN: _Input(), ACL_IN: _Input()}
         self.acl = bytearray()
+        self.voice = None
+
+    @property
+    def voice_available(self):
+        return self.voice is not None and self.voice.available
+
+    def enable_voice(self, transport) -> bool:
+        if self.voice is None:
+            try:
+                self.voice = Voice(transport)
+            except (usb1.USBError, ValueError, AttributeError) as exc:
+                LOG.warning("USB voice unavailable: %s", exc)
+            else:
+                self._configure(_configuration(self.voice.settings))
+        return self.voice_available
+
+    async def close_voice(self):
+        voice, self.voice = self.voice, None
+        if voice:
+            await voice.close()
 
     def on_packet(self, packet: bytes) -> None:
         """Enqueue a controller-to-host H4 event or ACL packet without its type."""
@@ -85,6 +112,8 @@ class BluetoothDevice(Device):
             if len(packet) < 3 or len(packet) != 3 + packet[2]:
                 raise ValueError("Invalid HCI event length")
             endpoint = EVENT_IN
+            if self.voice:
+                self.voice.event(packet)
         elif packet[:1] == b"\x02":
             if len(packet) < 5 or len(packet) != 5 + int.from_bytes(
                 packet[3:5], "little"
@@ -115,8 +144,17 @@ class BluetoothDevice(Device):
                 raise Stall()
             if data == b"\x03\x0c\x00":  # HCI Reset
                 self.acl.clear()
+                if self.voice:
+                    self.voice.links.clear()
+                    await self.voice.reset()
             self.send(b"\x01" + data)
             return b""
+        if self.voice and (
+            (kind, request) == (0, 9) or (kind, request, index) == (1, 11, 1)
+        ):
+            if request == 11 and value and value not in self.voice.settings:
+                raise Stall
+            await self.voice.reset()
         result = await super().control(setup, data)
         clear_out = (kind, request, index) == (2, 1, ACL_OUT)
         if (
@@ -131,7 +169,18 @@ class BluetoothDevice(Device):
 
     async def transfer(
         self, endpoint: int, length: int, data: bytes, iso: tuple[int, ...]
-    ) -> bytes:
+    ) -> bytes | IsoPackets:
+        if endpoint in self.pipeline:
+            incoming = endpoint == SCO_IN
+            if (
+                not self.voice_available
+                or length != sum(iso)
+                or len(data) != (0 if incoming else length)
+            ):
+                raise Stall
+            return await self.voice.transfer(
+                self._selected.get(1, 0), incoming, data, iso
+            )
         if iso or length < 0:
             raise Stall()
         if endpoint in self.inputs and not data:

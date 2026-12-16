@@ -1,7 +1,13 @@
 #requires -Version 7.4
-param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft,[switch]$UserMode,[switch]$SharedUsb)
+param(
+    [switch]$Offline, [switch]$PlayerOnly, [switch]$ExperimentalFft,
+    [switch]$UserMode, [switch]$SharedUsb, [switch]$ForDistribution,
+    [string]$BluetoothUsbId, [string]$AudioUsbId
+)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
+$usbIds = & "$PSScriptRoot/usb-ids.ps1" -SharedUsb:$SharedUsb -ForDistribution:$ForDistribution `
+    -BluetoothUsbId $BluetoothUsbId -AudioUsbId $AudioUsbId
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $version = & "$root/native/version.ps1"
 $out="$root\build\rust"
@@ -9,9 +15,19 @@ $helper="$root\build\native\install\l2hc-install.exe"
 $previous=$env:L2HC_RC
 $oldPath=$env:Path
 $oldPlugins=$env:QT_PLUGIN_PATH
+$oldAudioId=$env:WINCLIP_AUDIO_USB_ID
 $qt="$root\build\qt\6.10.2\msvc2022_64"
 Push-Location $PSScriptRoot
 try {
+    # option_env! tracks changes for Cargo. Ordinary builds must not inherit
+    # a caller's setting from the shell or a previous candidate build.
+    $env:WINCLIP_AUDIO_USB_ID=$null
+    if ($ForDistribution) {
+        $env:WINCLIP_AUDIO_USB_ID=$usbIds.audio
+        Write-Host "WinClip shared USB candidate: Bluetooth $($usbIds.bluetooth), audio $($usbIds.audio)"
+    } elseif ($SharedUsb) {
+        Write-Warning 'Private experiment only. The two USB test IDs are not unique. Do not redistribute.'
+    }
     if (!(Test-Path "$qt\include\QtWidgets")) {
         if ($Offline) {throw 'Qt 6.10.2 missing. Run without -Offline first.'}
         if (!(Get-Command aqt -ErrorAction SilentlyContinue)) {scoop install aqtinstall}
@@ -31,6 +47,10 @@ try {
         $feature=if ($SharedUsb) {'shared-usb'} else {'user-mode'}
         $flags+=@('--features',$feature)
         $out="$root\build\$feature"
+        if ($ForDistribution) {
+            # Never merge PyInstaller output with an earlier test package.
+            $out="$root\build\shared-usb-candidate\$([guid]::NewGuid())"
+        }
         $PlayerOnly=$true
     }
     if ($ExperimentalFft) {
@@ -59,7 +79,7 @@ try {
     Copy-Item "$qt\sbom\qtbase-6.10.2.cdx.json" -Destination "$out\qt-notices"
     if ($UserMode) {
         & "$PSScriptRoot/notices.ps1" -Offline:$Offline -OutputDirectory $out
-        & "$PSScriptRoot/usb.ps1" -OutputDirectory $out -Offline:$Offline
+        & "$PSScriptRoot/usb.ps1" -OutputDirectory $out -Offline:$Offline -UsbIds $usbIds
         cmake -S "$root/native/usb" -B "$root/build/usb-session" -A x64
         cmake --build "$root/build/usb-session" --config Release
         ctest --test-dir "$root/build/usb-session" -C Release --output-on-failure
@@ -71,6 +91,10 @@ try {
             }
             $defines+='/DSHARED_USB'
             $installer="$root\build\WinClip-Shared-Setup.exe"
+            if ($ForDistribution) {
+                $defines+="/DSHARED_CANDIDATE=$out"
+                $installer="$root\build\WinClip-Shared-Candidate-Setup.exe"
+            }
         }
         makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" @defines "$root\native\usb\setup.nsi"
         Get-Item $installer | Select-Object FullName,Length
@@ -82,6 +106,7 @@ try {
     }
     Get-ChildItem "$out\*.exe" | Select-Object FullName,Length
 } finally {
+    $env:WINCLIP_AUDIO_USB_ID=$oldAudioId
     $env:L2HC_RC=$previous
     $env:Path=$oldPath
     $env:QT_PLUGIN_PATH=$oldPlugins

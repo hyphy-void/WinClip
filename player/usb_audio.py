@@ -9,14 +9,16 @@ import struct
 import time
 
 if __package__:
+    from .usb_ids import AUDIO
     from .usbip_server import Device, Stall
 else:
+    from usb_ids import AUDIO
     from usbip_server import Device, Stall
 
 
 # https://pid.codes/1209/0002/ is non-unique and for private testing only.
 # Replace with an allocated ID before distributing a device.
-VID, PID = 0x1209, 0x0002
+VID, PID = AUDIO
 PRODUCT, SERIAL = "WinClip L2HC", "WinClipAudio01"
 OUT = 0x01
 FRAME_BYTES = 6  # stereo, packed signed 24-bit PCM

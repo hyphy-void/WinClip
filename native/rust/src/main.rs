@@ -58,7 +58,17 @@ enum Idle {
     Waiting,
     Failed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Calls {
+    Off,
+    Switching,
+    Windows,
+    Disabled,
+    Unavailable,
+}
 struct Connection {
+    calls: Calls,
+    restore_requested: bool,
     requested: bool,
     // Only an explicit user action may initiate a link to an offline peer.
     dialing: bool,
@@ -71,6 +81,8 @@ struct Connection {
 impl Connection {
     const fn new() -> Self {
         Self {
+            calls: Calls::Off,
+            restore_requested: false,
             requested: false,
             dialing: false,
             generation: 0,
@@ -81,8 +93,15 @@ impl Connection {
         }
     }
     fn request(&mut self, enabled: bool) {
-        if enabled && self.disconnect.is_some() {
+        if enabled
+            && (self.disconnect.is_some()
+                || self.calls == Calls::Switching
+                || self.restore_requested)
+        {
             return;
+        }
+        if enabled {
+            self.calls = Calls::Off;
         }
         if !enabled {
             self.generation += 1;
@@ -90,6 +109,19 @@ impl Connection {
         self.requested = enabled;
         self.dialing = enabled && self.online != Some(true);
         self.idle = Idle::Waiting;
+    }
+    fn hand_off(&mut self) {
+        if SHARED_USB && self.requested && self.busy {
+            self.request(false);
+            self.calls = Calls::Switching;
+        }
+    }
+    fn request_restore(&mut self) {
+        if SHARED_USB && !self.busy && !self.requested {
+            self.calls = Calls::Off;
+            self.restore_requested = true;
+            self.busy = true;
+        }
     }
     fn observe(&mut self, online: Option<bool>) {
         // A transient query failure is not a Bluetooth disconnection.
@@ -151,6 +183,30 @@ fn only_reuse_a_live_usb_stream_at_the_same_sample_rate() {
 
 type SendRtp<'a> = dyn FnMut(Vec<u8>) -> Result<usize> + Send + 'a;
 
+// Register only the shared-mode real-time audio pump. The same worker also
+// does PnP and recovery outside this scope, at its normal priority.
+struct AudioTask(windows_sys::Win32::Foundation::HANDLE);
+impl AudioTask {
+    fn enter() -> Option<Self> {
+        use windows_sys::{Win32::System::Threading::AvSetMmThreadCharacteristicsW, core::w};
+        let mut index = 0;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) };
+        if handle.is_null() {
+            write_log(&format!(
+                "Audio scheduling unavailable: {}",
+                std::io::Error::last_os_error()
+            ));
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+impl Drop for AudioTask {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
 fn session(attempt: Attempt, limit: u64) -> Result<()> {
     let mode = attempt.mode;
     let started = Instant::now();
@@ -202,6 +258,7 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             });
             let mut deadline = Instant::now() + Duration::from_millis(20);
             let pump = (|| -> Result<()> {
+                let _audio_task = if SHARED_USB { AudioTask::enter() } else { None };
                 while attempt.active() && (limit == 0 || frames < limit) {
                     if reader.as_ref().is_some_and(|r| r.is_finished()) || writer.is_finished() {
                         break;
@@ -225,7 +282,8 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                     let timer = (limit != 0).then(Instant::now);
                     let data = enc.encode(pcm, rate)?;
                     if let Some(start) = timer {
-                        encode_us.push(start.elapsed().as_micros());
+                        encode_us
+                            .push(u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX));
                     }
                     for (i, p) in codec::packets(data, mtu, &mut seq, ts)?
                         .into_iter()
@@ -309,12 +367,13 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             encode_us.sort_unstable();
             let n = encode_us.len();
             write_log(&format!(
-                "Encoder us n={n} mean={} p50={} p99={} max={} over_10ms={} writer_peak={writer_peak}",
-                encode_us.iter().sum::<u128>() / n as u128,
+                "Encoder us n={n} mean={} p50={} p99={} max={} over_10ms={} writer_peak={writer_peak} pid={}",
+                encode_us.iter().copied().map(u64::from).sum::<u64>() / n as u64,
                 encode_us[(n - 1) / 2],
                 encode_us[(99 * n).div_ceil(100) - 1],
                 encode_us[n - 1],
                 encode_us.iter().filter(|&&t| t > 10_000).count(),
+                std::process::id(),
             ));
         }
         log(&format!(
@@ -769,6 +828,24 @@ fn reconnect_after_link_loss_and_endpoint_removal() {
         ]
     );
 }
+fn test_frames(seconds: Option<&str>) -> Result<u64> {
+    let seconds = seconds.unwrap_or("18").parse::<u64>()?;
+    ensure!(
+        (1..=86400).contains(&seconds),
+        "test duration must be 1..86400 seconds"
+    );
+    Ok(seconds * 100)
+}
+
+#[test]
+fn bounded_hardware_test() {
+    assert_eq!(test_frames(None).unwrap(), 1800);
+    assert_eq!(test_frames(Some("600")).unwrap(), 60000);
+    for invalid in ["0", "86401", "-1", "invalid"] {
+        assert!(test_frames(Some(invalid)).is_err());
+    }
+}
+
 fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(not(feature = "fft-mdct"))]
@@ -777,6 +854,7 @@ fn run() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         Some("--restore") if USER_MODE => usb::maintenance("--restore"),
+        Some("--check-calls") if SHARED_USB => usb::windows_calls(),
         Some("--update-portable") if !USER_MODE => update::portable(),
         Some("--self-test") => {
             let mut encoder = codec::Encoder::configured(48000, false)?;
@@ -813,8 +891,10 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("--test-stream") => {
+            let frames = test_frames(args.get(1).map(String::as_str))?;
+            ensure!(args.len() <= 2, "expected --test-stream [seconds]");
             connection().request(true);
-            watch(1800)
+            watch(frames)
         }
         Some("--deploy" | "--remove" | "--update-portable") if USER_MODE => {
             anyhow::bail!("unsupported user-mode command")

@@ -428,6 +428,59 @@ pub fn stock_sink(peer: u64) -> bool {
         .is_some_and(|service| service.eq_ignore_ascii_case("BthA2dp"))
 }
 
+// Resolve the target again after Windows retakes the USB radio. Device
+// instance handles from a previous PnP enumeration cannot be cached.
+pub fn call_nodes(peer: u64) -> (Option<u32>, Option<u32>) {
+    (
+        peer_node(peer, r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}", "_"),
+        peer_node(peer, r"BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}", "_"),
+    )
+}
+
+pub fn freeclip_address() -> Result<u64> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: 1,
+        fReturnConnected: 1,
+        fReturnRemembered: 1,
+        ..Default::default()
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    let mut peers = vec![];
+    unsafe {
+        let find = BluetoothFindFirstDevice(&params, &mut info);
+        ensure!(!find.is_null(), "未找到 Windows 已配对的蓝牙设备");
+        loop {
+            let end = info
+                .szName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szName.len());
+            if info.fAuthenticated != 0
+                && String::from_utf16_lossy(&info.szName[..end])
+                    .trim()
+                    .eq_ignore_ascii_case("HUAWEI FreeClip 2")
+            {
+                peers.push(info.Address.Anonymous.ullLong);
+            }
+            if BluetoothFindNextDevice(find, &mut info) == 0 {
+                let code = GetLastError();
+                BluetoothFindDeviceClose(find);
+                ensure!(code == ERROR_NO_MORE_ITEMS, "蓝牙设备枚举失败 {code}");
+                break;
+            }
+        }
+    }
+    peers.sort_unstable();
+    peers.dedup();
+    ensure!(peers.len() == 1, "请在 Windows 中配对一副 FreeClip 2");
+    Ok(peers[0])
+}
+
 // Once disable succeeds we must finish enabling the same service even if the
 // Bluetooth link drops or the player is already shutting down.
 fn cycle_sink(mut set: impl FnMut(bool) -> u32, mut delay: impl FnMut()) -> Result<()> {

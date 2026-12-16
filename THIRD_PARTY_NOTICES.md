@@ -16,6 +16,8 @@
 
 [用户态构建](native/usb/README.md) 使用 Rust 和 Qt，省略 SysVAD 及两个自研内核驱动。它包含 BlueCaster 助手（附 LICENSE-BlueCaster.txt）、由 PyInstaller 冻结的 Python 蓝牙桥、Bumble、libusb1、libusb、pywin32 及其传递依赖，使用 Windows 自带的 WinUSB。固件从本机驱动读取。该构建用于本地验证，公开分发前须另行核对冻结环境、第三方依赖许可、声明与对应源码。
 
+安装目录中的 `usb-notices` 收录冻结包的 Python 许可文本、BlueCaster 独立助手的 Rust 依赖许可、原生文件 SHA-256 清单和 `Review.md`。清单按本次构建生成，未完成的人工核对和对应源码交付事项见该文件。
+
 蓝牙共享实验版另外调用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。其程序和虚拟总线驱动不随 WinClip 打包。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
 
 ## 旧版及开发工具

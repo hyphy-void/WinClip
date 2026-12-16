@@ -572,6 +572,7 @@ impl Drop for Capture {
 // 96 -> 48 kHz, 129 taps, 22 kHz cutoff, Kaiser beta=8.
 include!("fir.rs");
 
+pub(crate) mod calls;
 mod mirror;
 pub(crate) mod recovery;
 pub(crate) mod repair;

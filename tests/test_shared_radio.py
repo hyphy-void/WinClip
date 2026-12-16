@@ -84,6 +84,30 @@ class RadioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.private, [request, change])
         self.assertFalse(self.windows)
 
+    def test_voice_commands_never_target_private_or_unknown_links(self):
+        self.windows.voice_available = True
+        for op in [0x07, 0x28, 0x3D]:
+            self.radio.windows_command(bytes([1, op, 4, 2, 0x33, 0]))
+        self.radio.windows_command(bytes.fromhex("01 29 04 06") + b"target")
+        self.assertFalse(self.controller)
+        self.assertEqual([p[3] for p in self.windows], [2] * 4)
+        self.radio.windows_links.add(0x34)
+        request = bytes.fromhex("01 28 04 02 34 00")
+        self.windows.voice_available = False
+        self.radio.windows_command(request)
+        self.assertEqual(self.windows[-1][3], 0x11)
+        self.windows.voice_available = True
+        self.radio.windows_command(request)
+        self.assertEqual(self.controller, [request])
+
+    def test_synchronous_handles_do_not_become_acl_handles(self):
+        for addr in (b"target", b"second"):
+            event = bytes.fromhex("04 2c 11 00 35 00") + addr + bytes(8)
+            self.radio.on_packet(event)
+        self.assertEqual(len(self.windows), 1)
+        self.assertEqual(len(self.private), 1)
+        self.assertFalse(self.radio.windows_links)
+
     async def test_restore_event_mask_before_windows_initialization(self):
         host = MagicMock(pending_command=None)
         host.acl_packet_queue.max_in_flight = 8
@@ -104,11 +128,18 @@ class RadioTests(unittest.IsolatedAsyncioTestCase):
             radio.traffic.set()
             yield object()
 
-        with patch("shared_radio.attach", mounted):
+        with (
+            patch("shared_radio.attach", mounted),
+            patch("shared_radio.BluetoothDevice.enable_voice", return_value=False),
+            patch(
+                "shared_radio.BluetoothDevice.close_voice", new_callable=AsyncMock
+            ) as close,
+        ):
             async with share(transport, conn) as (radio, _):
                 self.assertTrue(radio.ready.is_set())
                 self.assertEqual(host.acl_packet_queue.max_in_flight, 6)
         self.assertFalse(radio.attached)
+        close.assert_awaited_once()
 
 
 if __name__ == "__main__":

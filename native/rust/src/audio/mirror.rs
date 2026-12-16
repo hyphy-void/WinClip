@@ -21,12 +21,21 @@ pub(super) fn source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
 
 const USB_NAME: &str = "WinClip L2HC";
 
+fn audio_usb_prefix() -> String {
+    // Source builds use the non-unique private test PID. The distribution
+    // build supplies exactly the same normalized VID:PID as the frozen bridge.
+    let id = option_env!("WINCLIP_AUDIO_USB_ID").unwrap_or("1209:0002");
+    let (vid, pid) = id.split_once(':').expect("expected audio VID:PID");
+    format!(r"USB\VID_{vid}&PID_{pid}")
+}
+
 fn winclip_usb(name: &str, interface: &str, composite: &str) -> bool {
+    let prefix = audio_usb_prefix();
     (name == USB_NAME || name == "WinClip L2HC (WinClip L2HC)")
         && interface
             .to_ascii_uppercase()
-            .starts_with(r"USB\VID_1209&PID_0002&MI_00\")
-        && composite.eq_ignore_ascii_case(r"USB\VID_1209&PID_0002\WinClipAudio01")
+            .starts_with(&format!(r"{prefix}&MI_00\"))
+        && composite.eq_ignore_ascii_case(&format!(r"{prefix}\WinClipAudio01"))
 }
 
 // The lab PID is shared. Verify both ancestors of the active MMDevice,
@@ -86,8 +95,14 @@ pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
 
 #[test]
 fn require_both_usb_ancestors_and_the_product_name() {
-    let interface = r"USB\VID_1209&PID_0002&MI_00\3&513996f&0&0000";
-    let composite = r"USB\VID_1209&PID_0002\WINCLIPAUDIO01";
+    let prefix = audio_usb_prefix();
+    let interface = &format!(r"{prefix}&MI_00\3&513996f&0&0000");
+    let composite = &format!(r"{prefix}\WINCLIPAUDIO01");
+    assert!(!winclip_usb(
+        USB_NAME,
+        interface,
+        &composite.replace("PID_", "PID_0")
+    ));
     assert!(winclip_usb(
         "WinClip L2HC (WinClip L2HC)",
         interface,

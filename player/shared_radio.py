@@ -52,6 +52,8 @@ ADDRESS_AT_3 = {
     0x3D,
 }
 ADDRESS_AT_4 = {0x07, 0x12, 0x36}
+SETUP_VOICE = (0x0407, 0x0428, 0x043D)
+ACCEPT_VOICE = (0x0429, 0x043E)
 
 
 def word(data, pos):
@@ -96,6 +98,16 @@ class SharedRadio:
         if opcode == 0x0C03:
             self.usb.on_packet(completion(opcode))
             return
+        if opcode in SETUP_VOICE or opcode in ACCEPT_VOICE:
+            # Never route synchronous traffic to the private media link.
+            if opcode in SETUP_VOICE:
+                blocked = len(packet) < 6 or word(packet, 4) not in self.windows_links
+            else:
+                blocked = len(packet) < 10 or packet[4:10] == self.address
+            if blocked or not self.usb.voice_available:
+                status = 0x02 if blocked else 0x11
+                self.usb.on_packet(struct.pack("<BBBBBH", 4, 15, 4, status, 1, opcode))
+                return
         if opcode == 0x0405 and packet[4:10] == self.address:
             # Connection already exists. Do not expose its private handle.
             self.usb.on_packet(struct.pack("<BBBBBH", 4, 15, 4, 0x0B, 1, opcode))
@@ -178,14 +190,16 @@ class SharedRadio:
             self.credits(packet)
             return
         private = False
-        if code == 3:
+        if code in (3, 0x2C):
             private = packet[6:12] == self.address
             LOG.debug(
                 "Connection complete, reserved=%s status=%02x", private, packet[3]
             )
-            if not private and not packet[3]:
+            if not private and not packet[3] and code == 3 and packet[12] == 1:
                 self.windows_links.add(word(packet, 4))
                 LOG.info("Windows BR/EDR connection established")
+            elif not private and (code == 0x2C or packet[12] != 1):
+                print(f"Windows voice connection status {packet[3]:02x}")
         elif code == 0x3E and packet[3] in (1, 10, 0x29) and not packet[4]:
             self.windows_links.add(word(packet, 5))
         elif code in HANDLE_AT_4:
@@ -239,6 +253,7 @@ async def share(transport, conn):
     transport.source.set_packet_sink(radio)
     host.set_packet_sink(PrivateSink(radio))
     try:
+        print(f"USB voice transport available: {radio.usb.enable_voice(transport)}")
         radio.attached = True
         async with attach(radio.usb) as server:
             await asyncio.wait_for(radio.ready.wait(), timeout=10)
@@ -252,6 +267,7 @@ async def share(transport, conn):
             yield radio, server
     finally:
         radio.attached = False
+        await radio.usb.close_voice()
         # Keep filtering packets until the transport closes. Otherwise late
         # Windows completions could be delivered to Bumble during disconnect.
         print(f"Windows HCI events {radio.events}, ACL sent {radio.windows_packets}")

@@ -6,8 +6,13 @@ RequestExecutionLevel admin
 !define DEST "$PROGRAMFILES64\WinClipUSB"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinClipUSB"
 !ifdef SHARED_USB
-  !define PRODUCT "WinClip 蓝牙共享实验版"
-  !define SOURCE_DIR "${ROOT}\build\shared-usb"
+  !ifdef SHARED_CANDIDATE
+    !define PRODUCT "WinClip 蓝牙共享候选版"
+    !define SOURCE_DIR "${SHARED_CANDIDATE}"
+  !else
+    !define PRODUCT "WinClip 蓝牙共享实验版"
+    !define SOURCE_DIR "${ROOT}\build\shared-usb"
+  !endif
 !else
   !define PRODUCT "WinClip 用户态版"
   !define SOURCE_DIR "${ROOT}\build\user-mode"
@@ -38,7 +43,7 @@ AllowSkipFiles off
 !define MUI_FINISHPAGE_TITLE "${PRODUCT}已安装"
 !ifdef SHARED_USB
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「${PRODUCT}」，点击「连接耳机」。确认 Windows 声音输出为「WinClip L2HC」后再播放。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。请先暂停播放，再点击「停止 L2HC」或从托盘退出服务，以免切回扬声器。"
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本实验版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本版本的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
 !else
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「WinClip 用户态版」，点击「连接耳机」开始镜像。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。要恢复 Windows 蓝牙，请点击「停止镜像」或从托盘退出服务。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止镜像并退出 WinClip。卸载会移除用户态版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置和日志。"
@@ -111,12 +116,12 @@ Section
   !insertmacro Prepare
   !ifdef SHARED_USB
     IfFileExists "$PROGRAMFILES64\USBip\usbip.exe" +2
-      Abort "请先单独安装 usbip-win2 v0.9.8.1 到默认目录，按提示重启后再安装本实验版。"
+      Abort "请先单独安装 usbip-win2 v0.9.8.1 到默认目录，按提示重启后再安装${PRODUCT}。"
   !endif
   ClearErrors
   ReadRegStr $0 HKLM "${KEY}" "InstallLocation"
   IfErrors +2
-    Abort "请先卸载已安装的 WinClip 用户态版或蓝牙共享实验版。"
+    Abort "请先卸载已安装的 WinClip 用户态版或蓝牙共享版。"
   IfFileExists "${LINK}" 0 +2
     Abort "开始菜单已存在同名快捷方式，请先检查现有安装。"
   ; Require a new directory inheriting the protected Program Files ACL.
