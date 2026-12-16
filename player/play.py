@@ -128,6 +128,10 @@ async def negotiate(conn):
     await conn.authenticate()
     await conn.encrypt()
     print("Authenticated and encrypted")
+    return await negotiate_media(conn)
+
+
+async def negotiate_media(conn):
     send_echo(conn, 1, 1, tlv(1, SERVICES))
     await asyncio.sleep(0.08)
     send_echo(conn, 5, 1, tlv(9, PROFILE))
@@ -467,7 +471,7 @@ async def disconnect_headset(conn):
 
 
 @asynccontextmanager
-async def connection(address, sync=False, *, shared=False, resident=False):
+async def connection(address, sync=False, *, shared=False):
     config = device.DeviceConfiguration(
         name="L2HC Windows",
         class_of_device=0x20010C,
@@ -504,16 +508,8 @@ async def connection(address, sync=False, *, shared=False, resident=False):
                 if shared:
                     from shared_radio import share
 
-                    async with share(usb, conn) as (radio, _):
-                        if resident:
-                            try:
-                                yield radio, conn, *result
-                            finally:
-                                # The resident engine can replace its private
-                                # link without replacing the shared adapter.
-                                conn = dev.connections.get(radio.handle)
-                        else:
-                            yield conn, *result
+                    async with share(usb, conn):
+                        yield conn, *result
                 else:
                     yield conn, *result
             finally:

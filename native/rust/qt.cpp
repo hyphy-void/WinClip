@@ -253,7 +253,9 @@ QWidget* qt_widget(int type,const char* name,const char* text,int event){
         QObject::connect(b,&QComboBox::currentIndexChanged,[event](int v){dashboard_event(event,v);});break;}
     case 9:{
         auto b=new glass::Switch(s);w=b;
-        QObject::connect(b,&QCheckBox::clicked,[event](bool v){dashboard_event(event,v);});break;}
+        // UI Automation can toggle a checkbox without a click. qt_set
+        // blocks signals when refreshing the UI from saved preferences.
+        QObject::connect(b,&QCheckBox::toggled,[event](bool v){dashboard_event(event,v);});break;}
     case 10:{auto b=new QLabel;w=b;b->setPixmap(logo.pixmap(40,40));break;}
     case 11:w=new DashboardWindow;w->setWindowTitle(s);w->setWindowIcon(logo);break;
     case 12:w=new glass::Surface(true);w->setWindowTitle(s);break;

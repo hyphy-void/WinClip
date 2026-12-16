@@ -1,5 +1,6 @@
 """Exercise H4 arbitration without pairing or modifying a Bluetooth device."""
 
+import struct
 import sys
 import unittest
 from contextlib import asynccontextmanager
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
 from shared_radio import SharedRadio, completion, share
+from windows_media import WindowsMedia
 
 
 class Sink(list):
@@ -140,6 +142,246 @@ class RadioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host.acl_packet_queue.max_in_flight, 6)
         self.assertFalse(radio.attached)
         close.assert_awaited_once()
+
+
+class WindowsLinkTests(unittest.IsolatedAsyncioTestCase):
+    def volume_link(self):
+        self.secure()
+
+        def acl(cid, data):
+            return (
+                struct.pack("<BHHHH", 2, 0x2033, len(data) + 4, len(data), cid) + data
+            )
+
+        self.radio.on_packet(acl(1, bytes.fromhex("02 02 04 00 17 00 34 02")))
+        self.radio.windows_command(
+            acl(1, bytes.fromhex("03 02 08 00 43 00 34 02 00 00 00 00"))
+        )
+        self.radio.windows_command(
+            acl(
+                564,
+                bytes.fromhex("10 11 0e 03 48 00 00 19 58 31 00 00 05 0d 00 00 00 00"),
+            )
+        )
+        self.radio.on_packet(
+            acl(67, bytes.fromhex("12 11 0e 0f 48 00 00 19 58 31 00 00 02 0d 25"))
+        )
+        self.windows.clear()
+        self.private.clear()
+        return acl, self.link.volume
+
+    def test_avrcp_volume_preserves_windows_notifications_and_credits(self):
+        acl, volume = self.volume_link()
+        conn = MagicMock()
+        self.assertEqual(volume.poll(conn, None, False), 0x8025)
+        self.assertIsNone(volume.poll(conn, 18, True))
+        conn.send_l2cap_pdu.assert_not_called()
+        self.assertIsNone(volume.poll(conn, None, False))
+        conn.send_l2cap_pdu.assert_called_once_with(
+            564, bytes.fromhex("f0 11 0e 00 48 00 00 19 58 50 00 00 01 12")
+        )
+        self.radio.on_packet(
+            acl(67, bytes.fromhex("f2 11 0e 09 48 00 00 19 58 50 00 00 01 12"))
+        )
+        self.assertEqual(volume.poll(conn, None, False), 0x8212)
+        self.assertFalse(self.windows or self.private)
+        gesture = acl(67, bytes.fromhex("12 11 0e 0d 48 00 00 19 58 31 00 00 02 0d 1a"))
+        self.radio.on_packet(gesture)
+        self.assertEqual(self.windows, [gesture])
+        self.assertEqual(volume.poll(conn, None, False), 0x811A)
+        self.radio.on_packet(self.down)
+        self.assertEqual(volume.poll(conn, 127, False), 0x8300)
+        self.assertEqual(conn.send_l2cap_pdu.call_count, 1)
+
+    def test_avrcp_timeout_keeps_windows_in_control(self):
+        acl, volume = self.volume_link()
+        conn = MagicMock()
+        volume.poll(conn, 18, False)
+        with patch("avrcp_volume.time.monotonic", return_value=1e12):
+            self.assertEqual(volume.poll(conn, 55, False), 0x8300)
+        late = acl(67, bytes.fromhex("f2 11 0e 09 48 00 00 19 58 50 00 00 01 12"))
+        self.radio.on_packet(late)
+        self.assertEqual(self.windows, [late])
+        self.assertIsNone(volume.poll(conn, 100, False))
+        self.assertEqual(conn.send_l2cap_pdu.call_count, 1)
+
+    def setUp(self):
+        self.controller, self.private, self.windows = Sink(), Sink(), Sink()
+        manager = SimpleNamespace(
+            identifiers={},
+            find_channel=lambda handle, cid: True if cid == 65535 else None,
+        )
+        self.device = SimpleNamespace(
+            host=self.private, connections={}, l2cap_channel_manager=manager
+        )
+        self.link = WindowsMedia(self.device, b"target")
+        self.radio = SharedRadio(
+            self.controller, self.private, None, None, 2, self.link
+        )
+        self.radio.usb = self.windows
+        self.radio.attached = True
+        self.up = bytes.fromhex("04 03 0b 00 33 00") + b"target\x01\x00"
+        self.down = bytes.fromhex("04 05 04 00 33 00 16")
+        self.auth = bytes.fromhex("04 06 03 00 33 00")
+        self.encrypt = bytes.fromhex("04 08 04 00 33 00 01")
+        self.radio.on_packet(self.up)
+
+    def secure(self):
+        conn = SimpleNamespace(authenticated=True, encryption=False)
+        self.device.connections[0x33] = conn
+        self.radio.on_packet(self.auth)
+        self.assertFalse(self.link.ready.is_set())
+        conn.encryption = True
+        self.radio.on_packet(self.encrypt)
+        return conn
+
+    async def test_windows_controls_security_and_disconnect(self):
+        key_request = bytes.fromhex("04 17 06") + b"target"
+        self.radio.on_packet(key_request)
+        conn = self.secure()
+        self.assertIs(await self.link.wait_connected(self.fail), conn)
+        self.assertEqual(self.private, [self.up, self.auth, self.encrypt])
+        self.assertEqual(self.windows, [self.up, key_request, self.auth, self.encrypt])
+        disconnect = bytes.fromhex("01 06 04 03 33 00 13")
+        self.radio.windows_command(disconnect)
+        self.assertEqual(self.controller, [disconnect])
+        self.radio.on_packet(self.down)
+        self.assertFalse(self.link.ready.is_set())
+        self.assertIsNone(self.link.handle)
+        self.assertEqual(self.private[-1], self.down)
+        self.assertEqual(self.windows[-1], self.down)
+
+    async def test_encrypted_peer_reconnect_without_local_auth_event(self):
+        # Use Bumble itself. A BR/EDR E0 Encryption Change doesn't set
+        # Connection.authenticated when the local host didn't initiate auth.
+        from bumble.device import Device
+        from bumble.host import Host
+
+        dev = Device(name="audio test", host=Host())
+        dev.host.ready = True
+        dev.host.acl_packet_queue = MagicMock()
+        link = self.radio.media = WindowsMedia(dev, b"target")
+        self.radio.on_packet(self.up)
+        conn = dev.connections[51]
+        self.radio.on_packet(self.encrypt)
+        self.assertTrue(conn.encryption)
+        self.assertFalse(conn.authenticated)
+        self.assertFalse(link.ready.is_set())
+
+        def reply(peer, status=0):
+            self.radio.busy = (0x040B, True)
+            event = bytes.fromhex("04 0e 0a 01 0b 04") + bytes([status]) + peer
+            self.radio.on_packet(event)
+            self.assertEqual(self.windows[-1], event)
+
+        reply(b"second")
+        reply(b"target", 1)
+        self.assertFalse(link.ready.is_set())
+        reply(b"target")
+        self.assertTrue(link.ready.is_set())
+        self.assertIs(await link.wait_connected(self.fail), conn)
+        self.assertFalse(conn.authenticated)
+        self.radio.on_packet(self.down)
+        self.radio.on_packet(self.up)
+        self.assertFalse(link.ready.is_set())
+        reply(b"target")
+        self.assertFalse(link.ready.is_set())
+        self.radio.on_packet(self.encrypt)
+        self.assertTrue(link.ready.is_set())
+        self.radio.on_packet(self.encrypt[:-1] + b"\x00")
+        self.assertFalse(link.ready.is_set())
+        self.radio.on_packet(self.encrypt)
+        self.assertTrue(link.ready.is_set())
+        self.radio.on_packet(bytes.fromhex("04 06 03 05 33 00"))
+        reply(b"target")
+        self.assertFalse(link.ready.is_set())
+        self.radio.on_packet(self.down)
+        reply(b"target")
+        self.radio.on_packet(self.up)
+        self.radio.on_packet(self.encrypt)
+        self.assertFalse(link.ready.is_set())
+
+    async def test_disconnected_generation_cannot_start_on_a_reused_handle(self):
+        import asyncio
+
+        async def reconnect(_):
+            self.radio.on_packet(self.down)
+            self.radio.on_packet(self.up)
+            self.secure()
+
+        with (
+            patch.object(asyncio, "sleep", reconnect),
+            self.assertRaisesRegex(RuntimeError, "disconnected during START"),
+        ):
+            await self.link.wait_connected(self.fail)
+        self.assertIs(
+            await self.link.wait_connected(self.fail), self.device.connections[51]
+        )
+
+    def test_voice_tracks_only_this_headset_and_clears_on_teardown(self):
+        def sync(address, status=0):
+            self.radio.on_packet(
+                bytes([4, 0x2C, 17, status, 0x45, 0]) + address + b"\x02" + bytes(7)
+            )
+
+        sync(b"second")
+        sync(b"target", 1)
+        self.assertFalse(self.link.voice_handles)
+        sync(b"target")
+        self.assertEqual(self.link.voice_handles, {0x45})
+        self.radio.on_packet(bytes.fromhex("04 05 04 00 45 00 16"))
+        self.assertFalse(self.link.voice_handles)
+        self.assertEqual(self.link.handle, 0x33)
+        sync(b"target")
+        self.radio.on_packet(self.down)
+        self.assertFalse(self.link.voice_handles)
+
+    def test_windows_profiles_and_media_have_separate_channels(self):
+        self.secure()
+        self.windows.clear()
+        self.private.clear()
+        echo = bytes.fromhex("02 33 20 0a 00 06 00 01 00 08 03 02 00 3f 01")
+        media = bytes.fromhex("02 33 20 05 00 03 00 ff ff 11")
+        fragment = bytes.fromhex("02 33 10 02 00 00 11")
+        config = bytes.fromhex("02 33 20 0c 00 08 00 01 00 04 01 04 00 ff ff 00 00")
+        profile = bytes.fromhex("02 33 20 05 00 03 00 40 00 11")
+        for packet in (echo, config, media, fragment, profile, fragment):
+            self.radio.on_packet(packet)
+        self.assertEqual(self.private, [echo, config, media, fragment])
+        self.assertEqual(self.windows, [profile, fragment])
+
+    def test_windows_a2dp_cannot_take_over_the_l2hc_session(self):
+        avdtp = bytes.fromhex("02 33 20 0c 00 08 00 01 00 02 07 04 00 19 00 40 00")
+        self.radio.windows_command(avdtp)
+        self.assertFalse(self.controller)
+        self.assertEqual(self.windows[-2], bytes.fromhex("04 13 05 01 33 00 01 00"))
+        self.assertEqual(
+            self.windows[-1][9:], bytes.fromhex("03 07 08 00 00 00 40 00 04 00 00 00")
+        )
+        other = bytes.fromhex("04 03 0b 00 34 00") + b"second\x01\x00"
+        self.radio.on_packet(other)
+        other_request = avdtp[:1] + b"\x34" + avdtp[2:]
+        self.radio.windows_command(other_request)
+        self.assertEqual(self.controller, [other_request])
+
+    def test_interleaved_fragments_and_fifo_credits_on_one_handle(self):
+        first = bytes.fromhex("02 33 20 05 00 03 00 70 00 01")
+        last = bytes.fromhex("02 33 10 02 00 02 03")
+        profile = bytes.fromhex("02 33 20 05 00 01 00 40 00 04")
+        self.radio.send(first)
+        self.radio.windows_command(profile)
+        self.radio.send(last)
+        self.assertEqual(self.controller, [first, last, profile])
+        self.radio.on_packet(bytes.fromhex("04 13 05 01 33 00 03 00"))
+        self.assertEqual(self.private[-1], bytes.fromhex("04 13 05 01 33 00 02 00"))
+        self.assertEqual(self.windows[-1], bytes.fromhex("04 13 05 01 33 00 01 00"))
+        self.radio.send(first)
+        self.radio.windows_command(profile)
+        self.radio.on_packet(self.down)
+        self.radio.on_packet(self.up)
+        self.radio.windows_command(profile)
+        self.assertEqual(self.controller, [first, last, profile, first, profile])
+        self.assertEqual(list(self.link.owners), [True])
 
 
 if __name__ == "__main__":

@@ -52,10 +52,36 @@ pub fn windows_calls() -> Result<()> {
     Ok(())
 }
 
-// In resident mode every command has exactly one u16 response. A down
-// headset is recoverable and must not tear down the Windows HCI device.
+// START can request a Windows reconnect before its final MTU response.
+// A system disconnect must not trigger an automatic redial.
+const REQUEST_WINDOWS: u16 = 0xfffd;
+const WINDOWS_DOWN: u16 = 0xfffe;
 const MEDIA_LOST: u16 = u16::MAX;
 const END_MEDIA: u16 = 0;
+const DISCONNECT: u16 = 3;
+// Only shared RTP acknowledgments carry these flags. Handshake words and
+// terminal status codes use the entire word.
+pub const VOICE: usize = 0x100;
+pub const SKIPPED_FRAME: usize = 0x200;
+pub const BACKLOG: usize = 0xff;
+
+#[derive(Debug)]
+struct WindowsDown;
+impl std::fmt::Display for WindowsDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows 蓝牙已断开")
+    }
+}
+impl std::error::Error for WindowsDown {}
+
+#[derive(Debug)]
+struct MediaLost;
+impl std::fmt::Display for MediaLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeClip 2 媒体连接已断开")
+    }
+}
+impl std::error::Error for MediaLost {}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
@@ -69,12 +95,23 @@ impl Phase {
     fn reply(&mut self, word: u16) -> Result<()> {
         let before = *self;
         *self = match (before, word) {
+            (Self::Starting | Self::Playing(_) | Self::Stopping, WINDOWS_DOWN) if SHARED_USB => {
+                *self = Self::Idle;
+                anyhow::bail!(WindowsDown)
+            }
             (Self::Starting | Self::Playing(_) | Self::Stopping, MEDIA_LOST) if SHARED_USB => {
                 *self = Self::Idle;
-                anyhow::bail!("FreeClip 2 媒体连接已断开，蓝牙共享仍在运行")
+                anyhow::bail!(MediaLost)
             }
-            (Self::Starting, 14..) => Self::Playing(word.into()),
+            (Self::Starting, mtu) if (14..REQUEST_WINDOWS).contains(&mtu) => {
+                Self::Playing(mtu.into())
+            }
             (Self::Playing(_), 0..=100) => before,
+            (Self::Playing(_), ack)
+                if SHARED_USB && usize::from(ack) & !(VOICE | SKIPPED_FRAME) <= 100 =>
+            {
+                before
+            }
             (Self::Stopping, END_MEDIA) => Self::Idle,
             _ => Self::Failed,
         };
@@ -112,12 +149,35 @@ impl Link {
         Ok(word)
     }
 
-    pub fn send(&mut self, packet: &[u8]) -> Result<usize> {
+    pub fn send(&mut self, packet: &[u8], volume: Option<u8>) -> Result<usize> {
         let Phase::Playing(mtu) = self.phase else {
             anyhow::bail!("USB link is not streaming")
         };
+        if let Some(value) = volume {
+            ensure!(SHARED_USB && value <= 127);
+            // The user may have enabled protection while RTP was queued.
+            let value = if HEARING_PROTECTION.load(SeqCst) {
+                value.min(audio::absolute::LIMITED)
+            } else {
+                value
+            };
+            self.output
+                .write_all(&(0x8000 | u16::from(value)).to_le_bytes())?;
+        }
         write_packet(&mut self.output, packet, mtu).inspect_err(|_| self.phase = Phase::Failed)?;
-        Ok(self.receive(Duration::from_secs(10))?.into())
+        let timeout = Duration::from_secs(10);
+        let word = self
+            .replies
+            .recv_timeout(timeout)
+            .inspect_err(|_| self.phase = Phase::Failed)?;
+        // Volume events prefix a single normal ACK, never an MTU or STOP.
+        if SHARED_USB
+            && matches!(word, 0x8000..=0x807f | 0x8100..=0x817f | 0x8200..=0x827f | 0x8300)
+        {
+            return Ok((usize::from(word) << 16) | usize::from(self.receive(timeout)?));
+        }
+        self.phase.reply(word)?;
+        Ok(word.into())
     }
 }
 
@@ -191,7 +251,29 @@ impl Engine {
                 "USB handshake timed out"
             );
             match link.replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(REQUEST_WINDOWS) if SHARED_USB => {
+                    // Re-establish the OEM link after takeover or on a click.
+                    // A warm auto-start or codec retry must never undo a
+                    // Windows disconnect that raced the START command.
+                    let dial = {
+                        let state = connection();
+                        !state.resident || state.dialing
+                    };
+                    if dial
+                        && attempt.active()
+                        && let Err(e) = audio::calls::connect_shared()
+                    {
+                        write_log(&format!("Windows headset connect: {e:#}"));
+                    }
+                }
                 Ok(word) => {
+                    if SHARED_USB && word == MEDIA_LOST {
+                        // The bridge still sees a Windows ACL. A media
+                        // failure must not re-arm automatic Bluetooth dialing.
+                        let mut state = connection();
+                        state.online = Some(true);
+                        state.dialing = false;
+                    }
                     link.phase.reply(word)?;
                     break usize::from(word);
                 }
@@ -199,12 +281,25 @@ impl Engine {
                 Err(_) => anyhow::bail!("WinUSB handshake failed"),
             }
         };
-        connection().resident = SHARED_USB;
+        if SHARED_USB {
+            let mut state = connection();
+            state.resident = true;
+            state.online = Some(true);
+            state.dialing = false;
+        }
         let result = stream(mtu, link);
-        // Capture and its temporary route have already been dropped here.
+        // Capture has already been dropped here.
         if SHARED_USB && matches!(link.phase, Phase::Playing(_)) {
             link.phase = Phase::Stopping;
-            link.output.write_all(&END_MEDIA.to_le_bytes())?;
+            let command = {
+                let state = connection();
+                if !state.requested && state.calls == Calls::Off && !STOP.load(SeqCst) {
+                    DISCONNECT
+                } else {
+                    END_MEDIA
+                }
+            };
+            link.output.write_all(&command.to_le_bytes())?;
             link.receive(Duration::from_secs(30))?;
             write_log(&format!("USB engine idle pid={}", self.child.id()));
         }
@@ -325,13 +420,91 @@ fn exercise(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> {
     result.and(cleanup)
 }
 
-// Do not take over on launch or retry a failed adapter switch automatically.
+// The paired device is visible through both the OEM and shared controllers.
+fn can_follow(state: &Connection) -> bool {
+    SHARED_USB
+        && !state.busy
+        && !state.requested
+        && !state.restore_requested
+        && state.calls == Calls::Off
+}
+
+#[derive(Default)]
+struct BluetoothFollow {
+    last: Option<(u64, bool)>,
+}
+impl BluetoothFollow {
+    fn sample(&mut self, state: &mut Connection, sample: Option<(u64, bool)>) -> bool {
+        let previous = self.last;
+        self.last = sample;
+        // Require two matching observations. Missing devices and failed
+        // queries cannot re-arm a cancelled or failed connection.
+        if sample != previous || !can_follow(state) {
+            return false;
+        }
+        let Some((_, online)) = sample else {
+            return false;
+        };
+        if state.online == Some(online) {
+            return false;
+        }
+        state.online = Some(online);
+        if online {
+            state.request(true);
+        } else {
+            state.idle = Idle::Waiting;
+        }
+        true
+    }
+
+    fn poll(&mut self) {
+        let (enabled, resident) = {
+            let state = connection();
+            (can_follow(&state), state.resident)
+        };
+        if !enabled || (!resident && home().join("restore.json").try_exists().unwrap_or(true)) {
+            self.last = None;
+            return;
+        }
+        // Never hold the UI mutex across Bluetooth or Core Audio calls.
+        let sample = radio::freeclip_address().ok().and_then(|peer| {
+            let online = radio::connected(peer)?;
+            if online
+                && connection().online != Some(true)
+                && audio::calls::mic_in_use(peer).unwrap_or(true)
+            {
+                return None;
+            }
+            Some((peer, online))
+        });
+        if !STOP.load(SeqCst) && self.sample(&mut connection(), sample) {
+            tray::refresh();
+        }
+    }
+}
+
+// Retry only the media negotiation on an existing Windows link.
+fn recover_media(state: &Connection, attempt: Attempt, error: &anyhow::Error) -> bool {
+    SHARED_USB
+        && state.resident
+        && error.is::<MediaLost>()
+        && state
+            .attempt()
+            .is_some_and(|current| attempt.compatible(current))
+}
+
 pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> {
     if limit != 0 {
         return exercise(limit, cycles, idle, alternate);
     }
     let mut engine: Option<Engine> = None;
+    let mut follow = BluetoothFollow::default();
+    let mut next_poll = Instant::now();
     while !STOP.load(SeqCst) {
+        if SHARED_USB && Instant::now() >= next_poll {
+            follow.poll();
+            next_poll = Instant::now() + Duration::from_secs(1);
+        }
         let (restore, switching, attempt) = {
             let mut state = connection();
             let attempt = state.attempt();
@@ -372,9 +545,24 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
             continue;
         }
         let result = if let Some(attempt) = attempt {
-            let result = play(&mut engine, attempt, 0);
+            follow.last = None;
+            let mut result = play(&mut engine, attempt, 0);
+            let lost = |err: &anyhow::Error| recover_media(&connection(), attempt, err);
+            if result.as_ref().is_err_and(lost) && attempt.active() {
+                write_log("FreeClip media lost, retrying on the shared radio");
+                tray::refresh();
+                result = play(&mut engine, attempt, 0);
+            }
             let mut state = connection();
             state.busy = state.calls == Calls::Switching;
+            if result.as_ref().is_err_and(|e| e.is::<WindowsDown>()) {
+                state.request(false);
+                state.online = Some(false);
+                drop(state);
+                write_log("Windows Bluetooth disconnected, waiting for the next connection");
+                tray::refresh();
+                continue;
+            }
             if state.attempt().is_some_and(|a| attempt.compatible(a)) || result.is_err() {
                 let failed = state.requested && result.is_err();
                 state.request(false);
@@ -386,8 +574,8 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
         } else if engine.as_ref().is_some_and(|e| e.reader.is_finished()) {
             {
                 let mut state = connection();
-                // A Resume click racing an idle crash must never start a
-                // fresh adapter takeover without its own confirmation.
+                // A Resume click racing an idle crash must not start a
+                // fresh adapter takeover.
                 state.request(false);
                 state.resident = false;
                 state.busy = true;
@@ -412,23 +600,137 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
     release(&mut engine)
 }
 
+#[cfg(feature = "shared-usb")]
+#[test]
+#[ignore = "reads paired Windows FreeClip status only, without starting a worker"]
+fn check_windows_follow() -> Result<()> {
+    let _com = audio::Com::new()?;
+    let peer = radio::freeclip_address()?;
+    let connected = radio::connected(peer);
+    let mic = audio::calls::mic_in_use(peer)?;
+    println!("Windows connected={connected:?}, microphone active={mic}");
+    let mut follow = BluetoothFollow::default();
+    follow.poll();
+    sleep(Duration::from_secs(1));
+    follow.poll();
+    assert_eq!(connection().requested, connected == Some(true) && !mic);
+    Ok(())
+}
+
+#[cfg(feature = "shared-usb")]
+#[test]
+fn follow_windows_once_per_stable_connection() {
+    let mut state = Connection::new();
+    let mut follow = BluetoothFollow::default();
+    let up = Some((7, true));
+    let down = Some((7, false));
+    for sample in [up, None, Some((8, true)), up] {
+        assert!(!follow.sample(&mut state, sample));
+        assert!(!state.requested);
+    }
+    assert!(follow.sample(&mut state, up));
+    assert!(state.requested && !state.dialing);
+    state.request(false);
+    state.idle = Idle::Failed;
+    for sample in [None, up, up, down, up, up, down] {
+        assert!(!follow.sample(&mut state, sample));
+        assert!(!state.requested);
+    }
+    assert!(follow.sample(&mut state, down));
+    assert_eq!(state.idle, Idle::Waiting);
+    assert!(!follow.sample(&mut state, up));
+    assert!(follow.sample(&mut state, up));
+    assert!(state.requested);
+}
+
+#[cfg(feature = "shared-usb")]
+#[test]
+fn follow_never_interrupts_manual_controls_or_calls() {
+    let mut state = Connection::new();
+    assert!(can_follow(&state));
+    state.request(true);
+    assert!(!can_follow(&state));
+    state.request(false);
+    state.resident = true;
+    assert!(can_follow(&state));
+    state.request_restore();
+    assert!(!can_follow(&state));
+    state.resident = false;
+    state.restore_requested = false;
+    state.busy = false;
+    let mut follow = BluetoothFollow::default();
+    for _ in 0..3 {
+        assert!(!follow.sample(&mut state, Some((7, true))));
+    }
+    for calls in [
+        Calls::Windows,
+        Calls::Disabled,
+        Calls::Unavailable,
+        Calls::Switching,
+    ] {
+        state.calls = calls;
+        assert!(!can_follow(&state));
+    }
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+fn windows_disconnect_waits_for_a_new_link_on_the_same_radio() {
+    for mut phase in [Phase::Starting, Phase::Playing(895), Phase::Stopping] {
+        let mut state = Connection::new();
+        state.resident = true;
+        state.request(true);
+        let error = phase.reply(WINDOWS_DOWN).unwrap_err();
+        assert!(error.is::<WindowsDown>());
+        assert_eq!(phase, Phase::Idle);
+        assert!(!recover_media(&state, state.attempt().unwrap(), &error));
+        state.request(false);
+        state.online = Some(false);
+        let mut follow = BluetoothFollow::default();
+        for sample in [Some((7, false)), None, Some((7, true))] {
+            assert!(!follow.sample(&mut state, sample));
+            assert!(!state.requested);
+        }
+        assert!(follow.sample(&mut state, Some((7, true))));
+        assert!(state.resident && state.requested && !state.dialing);
+    }
+}
+
 #[test]
 #[cfg(feature = "shared-usb")]
 fn suspended_link_requires_ack_before_another_start() {
     let mut phase = Phase::Starting;
     phase.reply(895).unwrap();
     phase.reply(0).unwrap();
+    for flags in [VOICE, SKIPPED_FRAME, VOICE | SKIPPED_FRAME] {
+        phase.reply((flags | 40) as u16).unwrap();
+    }
     assert_eq!(phase, Phase::Playing(895));
     phase = Phase::Stopping;
     phase.reply(0).unwrap();
     assert_eq!(phase, Phase::Idle);
     for mut phase in [Phase::Starting, Phase::Playing(895), Phase::Stopping] {
-        assert!(phase.reply(MEDIA_LOST).is_err());
+        let error = phase.reply(MEDIA_LOST).unwrap_err();
+        let mut state = Connection::new();
+        state.request(true);
+        let attempt = state.attempt().unwrap();
+        assert!(!recover_media(&state, attempt, &error));
+        state.resident = true;
+        assert!(recover_media(&state, attempt, &error));
+        assert!(!recover_media(
+            &state,
+            attempt,
+            &anyhow::anyhow!("other failure")
+        ));
+        state.hand_off();
+        assert!(!recover_media(&state, attempt, &error));
         assert_eq!(phase, Phase::Idle);
     }
     for (mut phase, invalid) in [
         (Phase::Starting, 0),
         (Phase::Playing(895), 101),
+        (Phase::Playing(895), VOICE as u16 | 101),
+        (Phase::Playing(895), 0x400),
         (Phase::Stopping, 1),
         (Phase::Idle, 0),
     ] {
@@ -488,7 +790,7 @@ fn bridge_receives_framed_rtp_without_driver_slot() {
         write_packet(&mut bytes, &packet, 895).unwrap();
     }
     assert_eq!(bytes.len(), 2 * 615);
-    for (i, record) in bytes.chunks_exact(615).enumerate() {
+    for (i, record) in bytes.as_chunks::<615>().0.iter().enumerate() {
         assert_eq!(record[..6], [101, 2, 128, 96, 0, i as u8]);
         assert_eq!(record[14], u8::from(i == 0));
     }

@@ -3,7 +3,8 @@ use super::*;
 use std::sync::Mutex;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 
-// Per-process send level. A fresh launch always starts quietly.
+// Only the exclusive mirror has a private level. It must never adjust
+// the physical speakers that happen to be the default output.
 pub(super) static GAIN: Mutex<(i32, bool)> = Mutex::new((10, false));
 
 pub(super) fn gain() -> f32 {
@@ -63,26 +64,39 @@ fn usb_parents(device: &IMMDevice) -> Option<(String, String)> {
     }
 }
 
+fn active_shared(en: &IMMDeviceEnumerator) -> Result<Option<IMMDevice>> {
+    let endpoints = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+    let mut found = None;
+    for i in 0..unsafe { endpoints.GetCount()? } {
+        let device = unsafe { endpoints.Item(i)? };
+        let label = name(&device);
+        if label.starts_with(USB_NAME)
+            && let Some((interface, composite)) = usb_parents(&device)
+            && winclip_usb(&label, &interface, &composite)
+        {
+            ensure!(found.is_none(), "发现多个 WinClip L2HC 播放设备");
+            found = Some(device);
+        }
+    }
+    Ok(found)
+}
+
+// The dashboard must not wait for USB enumeration, or fall back to a
+// different endpoint while the virtual headphones are reconnecting.
+pub(super) fn shared_volume() -> Result<IAudioEndpointVolume> {
+    let en: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let d = active_shared(&en)?.ok_or_else(|| anyhow::anyhow!("WinClip L2HC 未就绪"))?;
+    Ok(unsafe { d.Activate(CLSCTX_ALL, None)? })
+}
+
 pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
     use std::time::{Duration, Instant};
     let en: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
     let start = Instant::now();
     loop {
-        let endpoints = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
-        let mut found = None;
-        for i in 0..unsafe { endpoints.GetCount()? } {
-            let device = unsafe { endpoints.Item(i)? };
-            let label = name(&device);
-            if label.starts_with(USB_NAME)
-                && let Some((interface, composite)) = usb_parents(&device)
-                && winclip_usb(&label, &interface, &composite)
-            {
-                ensure!(found.is_none(), "发现多个 WinClip L2HC 播放设备");
-                found = Some(device);
-            }
-        }
-        if let Some(device) = found {
+        if let Some(device) = active_shared(&en)? {
             return Ok((en, device));
         }
         ensure!(
@@ -119,19 +133,20 @@ fn require_both_usb_ancestors_and_the_product_name() {
 
 #[cfg(feature = "shared-usb")]
 #[test]
-#[ignore = "requires attached WinClip USB headphones and temporarily selects them"]
+#[ignore = "requires attached WinClip USB headphones and Windows render endpoints"]
 fn shared_render_loopback() -> Result<()> {
     let _com = Com::new()?;
-    let (en, device) = shared_source()?;
+    let (en, _) = shared_source()?;
     let roles = || -> Result<_> {
-        [eConsole, eMultimedia]
+        [eConsole, eMultimedia, eCommunications]
             .into_iter()
             .map(|r| id(&unsafe { en.GetDefaultAudioEndpoint(eRender, r)? }))
             .collect::<Result<Vec<_>>>()
     };
     let old = roles()?;
     let mut cap = Capture::shared()?;
-    assert_eq!(roles()?, vec![id(&device)?; 2]);
+    assert!(cap._route.is_none());
+    assert_eq!(roles()?, old);
     let vol = cap.vol.as_ref().unwrap();
     println!(
         "{} level={} muted={}",
@@ -188,7 +203,47 @@ pub(super) fn initialize(client: &IAudioClient) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "user-mode")]
+#[cfg(feature = "shared-usb")]
+#[test]
+#[ignore = "temporarily lowers the attached WinClip USB endpoint volume"]
+fn shared_volume_sync() -> Result<()> {
+    let _com = Com::new()?;
+    let (_, d) = shared_source()?;
+    unsafe {
+        let v: IAudioEndpointVolume = d.Activate(CLSCTX_ALL, None)?;
+        let original = v.GetMasterVolumeLevelScalar()?;
+        let muted = v.GetMute()?.as_bool();
+        println!("Windows={original}, muted={muted}, WinClip={:?}", volume()?);
+        ensure!(original >= 0.03, "requires at least 3% volume");
+        struct Restore(IAudioEndpointVolume, f32, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = self.0.SetMasterVolumeLevelScalar(self.1, std::ptr::null());
+                    let _ = self.0.SetMute(self.2, std::ptr::null());
+                }
+            }
+        }
+        let _restore = Restore(v.clone(), original, muted);
+        let lower = (original * 100.).round() as i32 - 1;
+        v.SetMasterVolumeLevelScalar(lower as f32 / 100., std::ptr::null())?;
+        assert_eq!(volume()?, (lower, muted));
+        set_level(lower - 1)?;
+        assert_eq!(
+            (v.GetMasterVolumeLevelScalar()? * 100.).round() as i32,
+            lower - 1
+        );
+        if !muted {
+            v.SetMute(true, std::ptr::null())?;
+            assert_eq!(volume()?, (lower - 1, true));
+            toggle_mute()?;
+            assert!(!v.GetMute()?.as_bool());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "user-mode", not(feature = "shared-usb")))]
 #[test]
 fn send_level_works_without_com_or_a_virtual_device() -> Result<()> {
     assert_eq!(volume()?, (10, false));

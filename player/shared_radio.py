@@ -1,8 +1,7 @@
-"""Share an already connected FreeClip ACL link with a virtual Windows HCI.
+"""Share the physical controller with a virtual Windows HCI.
 
-Bumble establishes the one private BR/EDR connection first. Windows then
-controls discovery, other connections and LE. Never duplicate ACL payloads
-or completion credits between hosts.
+In system mode Windows owns all links and Bumble handles only the selected
+headset's media channels. The standalone transport reserves a whole link.
 """
 
 import asyncio
@@ -65,7 +64,8 @@ def completion(opcode, status=0):
 
 
 class SharedRadio:
-    def __init__(self, sink, host, handle, address, windows_slots):
+    def __init__(self, sink, host, handle, address, windows_slots, media=None):
+        self.media = media
         self.sink = sink
         self.host = host
         self.handle = handle
@@ -88,7 +88,7 @@ class SharedRadio:
             if handle in self.windows_links:
                 self.traffic.set()
                 self.windows_packets += 1
-                self.sink.on_packet(packet)
+                self.send(packet, True)
             return
         opcode = word(packet, 1)
         LOG.debug("Windows HCI command %04x", opcode)
@@ -128,6 +128,12 @@ class SharedRadio:
         self.send(packet, True)
 
     def send(self, packet, windows=False):
+        if self.media and packet[0] == 2:
+            if word(packet, 1) & 0xFFF == self.media.handle:
+                self.media.send(self, packet, windows)
+                return
+            if not windows:
+                return
         if packet[0] != 1 or word(packet, 1) == 0x0C35:
             # Host Number Of Completed Packets has no command response.
             self.sink.on_packet(packet)
@@ -152,6 +158,9 @@ class SharedRadio:
     def credits(self, packet):
         records = (bytearray(), bytearray())
         for pos in range(4, len(packet), 4):
+            if self.media and word(packet, pos) == self.media.handle:
+                self.media.credits(records, word(packet, pos + 2))
+                continue
             records[word(packet, pos) != self.handle].extend(packet[pos : pos + 4])
         for windows, record in enumerate(records):
             if record:
@@ -163,6 +172,11 @@ class SharedRadio:
     def on_packet(self, packet):
         # Physical controller -> selected host. Never log raw packets.
         if packet[0] == 2:
+            if self.media and word(packet, 1) & 0xFFF == self.media.handle:
+                owner = self.media.incoming(packet)
+                if owner is not None:
+                    self.deliver(packet, not owner)
+                return
             self.deliver(packet, word(packet, 1) & 0xFFF != self.handle)
             return
         if packet[0] != 4:
@@ -184,12 +198,16 @@ class SharedRadio:
             if windows and code == 14 and opcode == 0x0C1A and not packet[6]:
                 # The Windows stack has configured the controller and enabled scanning.
                 self.ready.set()
+            if windows and code == 14 and opcode == 0x040B and self.media:
+                self.media.bond_reply(packet)
             self.deliver(packet, windows)
             self.pump()
             return
         if code == 0x13:
             self.credits(packet)
             return
+        if self.media:
+            self.media.event(packet)
         private = False
         if code in (3, 0x2C):
             private = packet[6:12] == self.address
@@ -238,10 +256,10 @@ class PrivateSink:
 
 
 @asynccontextmanager
-async def share(transport, conn):
+async def share(transport, conn=None, *, media=None):
     from bumble import hci
 
-    host = conn.device.host
+    host = (media or conn).device.host
     queue = host.acl_packet_queue
     total = queue.max_in_flight
     if total < 4 or host.pending_command is not None:
@@ -256,7 +274,12 @@ async def share(transport, conn):
         )
     windows_slots = max(2, total // 3)
     radio = SharedRadio(
-        transport.sink, host, conn.handle, bytes(conn.peer_address), windows_slots
+        transport.sink,
+        host,
+        conn.handle if conn else None,
+        bytes(conn.peer_address) if conn else None,
+        windows_slots,
+        media,
     )
     print(f"Sharing HCI, controller buffers: {total - windows_slots} + {windows_slots}")
     queue.max_in_flight = total - windows_slots

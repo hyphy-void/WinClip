@@ -242,6 +242,7 @@ fn clear_settings(dir: &std::path::Path) -> Result<()> {
         "disable-updates",
         "rust-mode",
         "rust-theme",
+        "rust-hearing-protection",
         "rust.log",
         "rust.old",
         "tray.log",
@@ -283,6 +284,7 @@ fn purge_preserves_backups_pairing_and_unrelated_files() -> Result<()> {
         "rust.log",
         "rust.old",
         "rust-theme",
+        "rust-hearing-protection",
         "winclip-hidden-output",
         "preferences.json",
     ];
@@ -633,6 +635,11 @@ pub fn run(args: &[String]) -> Result<()> {
             && let Ok(t @ 0..=2) = v.parse::<usize>()
         {
             THEME.store(t, SeqCst)
+        }
+        if SHARED_USB {
+            // Only an explicit opt-out can remove the limit.
+            let setting = std::fs::read_to_string(home().join("rust-hearing-protection"));
+            HEARING_PROTECTION.store(setting.as_deref().ok() != Some("off"), SeqCst);
         }
         let drivers = if USER_MODE {
             None

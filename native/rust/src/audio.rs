@@ -74,35 +74,43 @@ pub fn ready() -> Result<()> {
     }
     endpoint().map(|_| ())
 }
+const PRIVATE_GAIN: bool = crate::USER_MODE && !crate::SHARED_USB;
+
+fn endpoint_volume() -> Result<IAudioEndpointVolume> {
+    if crate::SHARED_USB {
+        return mirror::shared_volume();
+    }
+    Ok(unsafe { endpoint()?.1.Activate(CLSCTX_ALL, None)? })
+}
 pub fn set_level(percent: i32) -> Result<()> {
-    if crate::USER_MODE {
+    if PRIVATE_GAIN {
         mirror::GAIN.lock().unwrap().0 = percent.clamp(0, 100);
         return Ok(());
     }
     unsafe {
-        let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
+        let v = endpoint_volume()?;
         v.SetMasterVolumeLevelScalar(percent.clamp(0, 100) as f32 / 100., std::ptr::null())?;
     }
     Ok(())
 }
 pub fn toggle_mute() -> Result<()> {
-    if crate::USER_MODE {
+    if PRIVATE_GAIN {
         let mut gain = mirror::GAIN.lock().unwrap();
         gain.1 = !gain.1;
         return Ok(());
     }
     unsafe {
-        let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
+        let v = endpoint_volume()?;
         v.SetMute(!v.GetMute()?.as_bool(), std::ptr::null())?;
     }
     Ok(())
 }
 pub fn volume() -> Result<(i32, bool)> {
-    if crate::USER_MODE {
+    if PRIVATE_GAIN {
         return Ok(*mirror::GAIN.lock().unwrap());
     }
     unsafe {
-        let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
+        let v = endpoint_volume()?;
         Ok((
             (100. * v.GetMasterVolumeLevelScalar()?).round() as i32,
             v.GetMute()?.as_bool(),
@@ -313,8 +321,7 @@ impl Route {
         }
         route.take_defaults()
     }
-    // USB Audio already publishes its own identity. Only change the two media
-    // roles, leaving communications and the endpoint properties untouched.
+    // Only the driver edition takes ownership of the two media roles.
     fn take_defaults(mut self) -> Result<Self> {
         unsafe {
             for role in [eConsole, eMultimedia] {
@@ -394,6 +401,7 @@ impl Drop for Route {
     }
 }
 pub struct Capture {
+    absolute: absolute::Absolute,
     _route: Option<Route>,
     client: IAudioClient,
     reader: IAudioCaptureClient,
@@ -403,11 +411,6 @@ pub struct Capture {
     hold: u32,
     tail: [f32; 256],
     pub drops: u64,
-}
-
-// Applies on the next start, never while an application is playing.
-pub fn auto_route() -> bool {
-    std::fs::read_to_string(crate::home().join("usb-auto-route")).is_ok_and(|v| v.trim() == "1")
 }
 
 impl Capture {
@@ -465,19 +468,17 @@ impl Capture {
             let reader = client.GetService()?;
             client.Start()?;
             let r = if crate::USER_MODE {
-                let route = if shared && auto_route() {
-                    Some(Route::prepare(en, &d)?.take_defaults()?)
-                } else {
-                    None
-                };
+                // Windows owns the default outputs throughout USB playback.
+                // Never take a route snapshot or restore one on disconnect.
                 *OUTPUT.lock().unwrap() = mirror::name(&d);
-                route
+                None
             } else if route {
                 Some(Route::new(en, &d)?)
             } else {
                 None
             };
             Ok(Self {
+                absolute: absolute::Absolute::default(),
                 _route: r,
                 client,
                 reader,
@@ -489,6 +490,14 @@ impl Capture {
                 drops: 0,
             })
         }
+    }
+    pub fn sync_volume(&mut self, event: usize) -> Result<Option<u8>> {
+        if crate::SHARED_USB
+            && let Some(vol) = &self.vol
+        {
+            return self.absolute.sync(vol, event);
+        }
+        Ok(None)
     }
     pub fn read(&mut self, half: bool) -> Result<&[u8]> {
         let mut gain = 1.0;
@@ -513,14 +522,21 @@ impl Capture {
             if let Some(vol) = &self.vol {
                 let muted = vol.GetMute()?.as_bool();
                 let level = vol.GetMasterVolumeLevelScalar()?;
+                if crate::SHARED_USB {
+                    gain = self
+                        .absolute
+                        .compensation(level, vol.GetMasterVolumeLevel().unwrap_or(f32::NAN));
+                }
                 if !crate::USER_MODE && self._route.is_some() {
                     repair::remember_volume(level, muted);
                 }
-                if muted || level <= 0. {
+                if muted || level <= 0. || gain == 0. {
                     self.hold = 10
                 }
             }
-            if crate::USER_MODE {
+            // WASAPI loopback on the shared USB endpoint already contains
+            // Windows' volume curve. Only the exclusive mirror needs gain.
+            if PRIVATE_GAIN {
                 gain = mirror::gain();
                 if gain == 0. {
                     self.hold = self.hold.max(1);
@@ -567,6 +583,9 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        if crate::SHARED_USB && self.vol.is_some() {
+            crate::VOLUME_WAIT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         if crate::USER_MODE {
             OUTPUT.lock().unwrap().clear();
         }
@@ -578,6 +597,7 @@ impl Drop for Capture {
 // 96 -> 48 kHz, 129 taps, 22 kHz cutoff, Kaiser beta=8.
 include!("fir.rs");
 
+pub(crate) mod absolute;
 pub(crate) mod calls;
 mod mirror;
 pub(crate) mod recovery;

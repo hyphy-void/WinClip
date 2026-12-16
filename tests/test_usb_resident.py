@@ -42,7 +42,20 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
             close=AsyncMock(),
         )
         self.info = play.V2 + bytes.fromhex("02140160")
-        self.enterContext(patch("play.connection", self.connection))
+        self.radio.media = SimpleNamespace(
+            handle=7,
+            device=self.dev,
+            volume=None,
+            wait_connected=AsyncMock(return_value=self.conn),
+            voice_handles=set(),
+        )
+        self.enterContext(patch("windows_media.windows_radio", self.connection))
+        self.negotiate = self.enterContext(
+            patch(
+                "play.negotiate_media",
+                AsyncMock(return_value=(self.proto, self.ep, self.info)),
+            )
+        )
         self.enterContext(patch("virtual_usb.attach", self.attach))
 
     def link(self, handle):
@@ -62,11 +75,10 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         return conn
 
     @asynccontextmanager
-    async def connection(self, peer, *, shared, resident):
-        self.assertTrue(shared and resident)
+    async def connection(self, peer):
         self.events.append("HCI up")
         try:
-            yield self.radio, self.conn, self.proto, self.ep, self.info
+            yield self.radio
         finally:
             self.events.append("HCI down")
 
@@ -121,10 +133,82 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-2:], ["audio down", "HCI down"])
         self.ep.close.assert_awaited_once()
 
+    async def test_absolute_volume_prefix_does_not_replace_or_modify_rtp(self):
+        volume = self.radio.media.volume = Mock()
+        volume.poll.side_effect = [0x8025, 0x8212, None]
+        data = words(1) + SEND + words(0x8012) + SEND + SEND + words(0)
+        self.assertEqual(
+            await self.run_commands(data), [895, 0x8025, 0, 0x8212, 0, 0, 0]
+        )
+        self.assertEqual(
+            [a.args[1] for a in volume.poll.call_args_list], [None, 18, None]
+        )
+        channel = self.conn.create_l2cap_channel.return_value
+        self.assertEqual(
+            [a.args[0] for a in channel.write.call_args_list], [PACKET] * 3
+        )
+        for invalid in [words(0x8080), words(0x8000, 0), words(0x8002)]:
+            with self.assertRaises(ValueError):
+                bridge.read_packet(io.BytesIO(invalid), 895, True)
+
+    async def test_credit_stall_resumes_without_restarting_shared_devices(self):
+        # No completions for 120 frames, then the controller catches up.
+        # Without backpressure the 101st write used to kill the session.
+        def enqueue(_):
+            self.acl.pending += 1
+
+        def complete(_):
+            self.acl.pending = 0
+
+        channel = self.conn.create_l2cap_channel.return_value
+        channel.write.side_effect = enqueue
+        self.acl.drain = AsyncMock(side_effect=complete)
+        reply = bridge.send_word
+        packets = 0
+
+        def ack(dst, word):
+            nonlocal packets
+            reply(dst, word)
+            if 0 < (word & ~bridge.SKIPPED_FRAME) <= 100:
+                packets += 1
+                if packets == 120:
+                    complete(self.conn.handle)
+
+        with patch.object(bridge, "send_word", side_effect=ack):
+            replies = await self.run_commands(words(1) + SEND * 123 + words(0))
+        self.assertEqual(
+            replies,
+            [895, *range(1, 41), *([40 | bridge.SKIPPED_FRAME] * 80), 1, 2, 3, 0],
+        )
+        self.assertEqual(channel.write.call_count, 43)
+        self.assertEqual(self.events.count("HCI up"), 1)
+        self.assertEqual(self.events.count("audio up"), 1)
+        self.conn.disconnect.assert_not_called()
+
+    async def test_voice_flags_and_one_skip_per_complete_frame(self):
+        self.radio.media.voice_handles.add(18)
+        self.acl.pending = 10
+        self.acl.drain = AsyncMock(
+            side_effect=lambda _: setattr(self.acl, "pending", 0)
+        )
+        fragment = words(len(PACKET)) + PACKET[:12] + b"\0" + PACKET[13:]
+        replies = await self.run_commands(words(1) + SEND + fragment + words(0))
+        self.assertEqual(
+            replies,
+            [895, 10 | bridge.VOICE | bridge.SKIPPED_FRAME, 10 | bridge.VOICE, 0],
+        )
+        self.conn.create_l2cap_channel.return_value.write.assert_not_called()
+
     async def test_lost_start_only_acknowledges_start(self):
         self.ep.start.side_effect = TimeoutError
         self.assertEqual(await self.run_commands(words(1)), [0xFFFF])
-        self.conn.disconnect.assert_awaited_once()
+        self.conn.disconnect.assert_not_called()
+
+    async def test_timeout_with_live_windows_link_does_not_report_disconnect(self):
+        self.radio.media.handle = self.conn.handle
+        self.radio.media.wait_connected.side_effect = TimeoutError()
+        self.assertEqual(await self.run_commands(words(1)), [bridge.MEDIA_LOST])
+        self.conn.disconnect.assert_not_called()
 
     async def test_lost_stop_only_acknowledges_stop(self):
         self.ep.stop.side_effect = asyncio.CancelledError
@@ -134,9 +218,10 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
     async def test_disconnect_during_drain_then_absent_on_retry(self):
         self.acl.pending = 1
         self.acl.drain = AsyncMock(side_effect=lambda _: self.dev.connections.clear())
-        self.dev.connect = AsyncMock(side_effect=TimeoutError)
+        self.radio.media.handle = None
+        self.radio.media.wait_connected.side_effect = [self.conn, TimeoutError()]
         replies = await self.run_commands(words(1, 0, 2))
-        self.assertEqual(replies, [895, 0xFFFF, 0xFFFF])
+        self.assertEqual(replies, [895, bridge.WINDOWS_DOWN, bridge.WINDOWS_DOWN])
         self.ep.stop.assert_not_called()
         self.assertEqual(self.events.count("HCI up"), 1)
         self.assertEqual(self.events.count("HCI down"), 1)
@@ -157,26 +242,39 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events, ["HCI up", "audio up", "audio down", "HCI down"])
 
     async def test_lost_packet_then_reconnect_without_hci_detach(self):
-        def reconnect(*args, **kwargs):
+        def reconnect(request):
+            if self.dev.connections:
+                return self.conn
+            self.radio.media.handle = 8
             return self.link(8)
 
         def negotiate(conn):
             return play.avdtp.Protocol(Mock(connection=conn)), self.ep, self.info
 
-        self.conn.create_l2cap_channel.return_value.write.side_effect = lambda _: (
+        def drop_link(_):
+            self.radio.media.handle = None
             self.dev.connections.clear()
+
+        self.conn.create_l2cap_channel.return_value.write.side_effect = drop_link
+        self.radio.media.wait_connected.side_effect = reconnect
+        self.negotiate.side_effect = negotiate
+        replies = await self.run_commands(
+            words(1) + SEND * 2 + words(2) + SEND + words(0)
         )
-        self.dev.connect = AsyncMock(side_effect=reconnect)
-        with patch("play.negotiate", AsyncMock(side_effect=negotiate)):
-            replies = await self.run_commands(
-                words(1) + SEND * 2 + words(2) + SEND + words(0)
-            )
-        self.assertEqual(replies, [895, 0, 0xFFFF, 895, 0, 0])
-        self.dev.connect.assert_awaited_once()
+        self.assertEqual(replies, [895, 0, bridge.WINDOWS_DOWN, 895, 0, 0])
+        self.assertEqual(self.negotiate.await_count, 2)
+        self.dev.connect.assert_not_called()
         self.assertEqual(self.events.count("HCI up"), 1)
         self.assertEqual(self.events.count("HCI down"), 1)
 
+    async def test_desktop_disconnect_releases_only_the_headset(self):
+        replies = await self.run_commands(words(1) + SEND + words(bridge.DISCONNECT))
+        self.assertEqual(replies, [895, 0, bridge.WINDOWS_DOWN])
+        self.conn.disconnect.assert_awaited_once()
+        self.ep.stop.assert_not_called()
+
     def test_reused_handle_and_windows_disconnects(self):
+        self.radio.media = None
         self.radio.attached = True
         self.radio.usb = Mock()
         self.radio.on_packet(bytes.fromhex("04 05 04 00 07 00 13"))

@@ -26,6 +26,8 @@ use std::{
 static STOP: AtomicBool = AtomicBool::new(false);
 static CONNECTION: Mutex<Connection> = Mutex::new(Connection::new());
 static MODE: AtomicUsize = AtomicUsize::new(0);
+static HEARING_PROTECTION: AtomicBool = AtomicBool::new(true);
+static VOLUME_WAIT: AtomicBool = AtomicBool::new(false);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static HISTORY: Mutex<Vec<dashboard::Sample>> = Mutex::new(Vec::new());
 static STREAMING: AtomicBool = AtomicBool::new(false);
@@ -121,6 +123,7 @@ impl Connection {
     }
     fn request_restore(&mut self) {
         if SHARED_USB && !self.busy && !self.requested {
+            self.online = Some(true);
             self.calls = Calls::Off;
             self.restore_requested = true;
             self.busy = true;
@@ -184,7 +187,7 @@ fn only_reuse_a_live_usb_stream_at_the_same_sample_rate() {
     assert!(!a.compatible(Attempt { generation: 2, ..a }));
 }
 
-type SendRtp<'a> = dyn FnMut(Vec<u8>) -> Result<usize> + Send + 'a;
+type SendRtp<'a> = dyn FnMut(Vec<u8>, Option<u8>) -> Result<usize> + Send + 'a;
 
 // Register only the shared-mode real-time audio pump. The same worker also
 // does PnP and recovery outside this scope, at its normal priority.
@@ -236,6 +239,9 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
         let (mut previous, mut down, mut up) = (0, 0, 0);
         let queued = AtomicUsize::new(0);
         let backlog = AtomicUsize::new(0);
+        let voice = AtomicBool::new(false);
+        let feedback = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
         let done = AtomicBool::new(false);
         let mut current = mode;
         let mut bitrate = codec::Bitrate::new(current);
@@ -246,7 +252,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
         let mut low_frames = 0;
         let (mut frames, mut high, mut nonzero, mut peak, mut late) = (0u64, 0, 0, 0, 0);
         let result = thread::scope(|scope| -> Result<()> {
-            let (tx, rx) = sync_channel::<Vec<u8>>(100);
+            let (tx, rx) = sync_channel::<(Vec<u8>, Option<u8>)>(100);
             let reader = signal.map(|signal| {
                 scope.spawn(|| -> Result<()> {
                     while !done.load(SeqCst) {
@@ -257,9 +263,22 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
             });
             let q = &queued;
             let acl = &backlog;
+            let call = &voice;
+            let remote = &feedback;
+            let skip_count = &skipped;
             let writer = scope.spawn(move || -> Result<()> {
-                for packet in rx {
-                    acl.store(send(packet)?, SeqCst);
+                for (packet, volume) in rx {
+                    let ack = send(packet, volume)?;
+                    if SHARED_USB {
+                        if ack >> 16 != 0 {
+                            remote.store(ack >> 16, SeqCst);
+                        }
+                        call.store(ack & usb::VOICE != 0, SeqCst);
+                        if ack & usb::SKIPPED_FRAME != 0 {
+                            skip_count.fetch_add(1, SeqCst);
+                        }
+                    }
+                    acl.store(ack & usb::BACKLOG, SeqCst);
                     q.fetch_sub(1, SeqCst);
                 }
                 Ok(())
@@ -278,6 +297,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                         deadline = Instant::now()
                     }
                     let drops_before = cap.drops;
+                    let mut volume = cap.sync_volume(feedback.swap(0, SeqCst))?;
                     let pcm = cap.read(hz == 48000)?;
                     // USB owns the entire adapter. Reuse the link on a
                     // bitrate-only change and keep timestamps continuous.
@@ -286,6 +306,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                         current = selected;
                         bitrate = codec::Bitrate::new(current);
                     }
+                    bitrate.prioritize_voice(voice.load(SeqCst));
                     let rate = bitrate.rate();
                     let timer = (limit != 0).then(Instant::now);
                     let data = enc.encode(pcm, rate)?;
@@ -303,7 +324,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                         let waiting = queued.fetch_add(1, SeqCst) + 1;
                         writer_peak = writer_peak.max(waiting);
                         ensure!(waiting <= 100, "send queue full");
-                        tx.try_send(p)
+                        tx.try_send((p, volume.take()))
                             .map_err(|_| anyhow::anyhow!("sender stopped"))?;
                     }
                     let pending = queued.load(SeqCst).max(backlog.load(SeqCst));
@@ -323,6 +344,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                     }
                     previous = rate;
                     if frames % 25 == 0 || changed {
+                        let skipped = skipped.load(SeqCst);
                         let mut h = HISTORY.lock().unwrap();
                         if h.len() == 600 {
                             h.remove(0);
@@ -339,6 +361,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                             peak,
                             late,
                             drops: cap.drops,
+                            skipped,
                         });
                         drop(h);
                         STREAMING.store(true, SeqCst);
@@ -346,7 +369,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
                             tray::refresh();
                         }
                         let s = format!(
-                            "{} kHz   ·   {rate} kbps   ·   {:.1}% @960\n{frames} 帧    待发 {pending}    峰值 {peak}    迟到 {late}    丢帧 {}",
+                            "{} kHz   ·   {rate} kbps   ·   {:.1}% @960\n{frames} 帧    待发 {pending}    峰值 {peak}    迟到 {late}    丢帧 {}    发送跳帧 {skipped}",
                             hz / 1000,
                             high as f64 * 100. / frames as f64,
                             cap.drops
@@ -393,7 +416,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
     };
     if let Some(engine) = engine {
         let result = engine.play(hz, attempt, |mtu, link| {
-            stream(mtu, None, &mut |packet| link.send(&packet))
+            stream(mtu, None, &mut |packet, volume| link.send(&packet, volume))
         });
         engine.rtp = (seq, ts);
         return result;
@@ -405,7 +428,7 @@ fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) ->
     }
     radio::advertised(|| {
         let (mut signal, mtu) = signal::Signal::connect(&r, hz, attempt)?;
-        stream(mtu, Some(&signal), &mut |mut packet| {
+        stream(mtu, Some(&signal), &mut |mut packet, _| {
             packet.insert(0, 1); // KMDF media slot
             r.call(3, &packet, 0)?;
             Ok(0)

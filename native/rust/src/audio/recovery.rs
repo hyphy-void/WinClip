@@ -71,7 +71,7 @@ impl Recovery {
     }
 }
 
-fn sessions(device: &IMMDevice) -> Result<Vec<IAudioSessionControl2>> {
+pub(super) fn sessions(device: &IMMDevice) -> Result<Vec<IAudioSessionControl2>> {
     unsafe {
         let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
         let list = manager.GetSessionEnumerator()?;

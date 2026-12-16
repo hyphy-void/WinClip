@@ -221,6 +221,46 @@ fn wait_endpoints(peer: u64, need_output: bool) -> Result<(Option<IMMDevice>, IM
     }
 }
 
+// Inspect only the paired headset. Dictation on another mic must not
+// interrupt playback, and a live Windows HFP call must keep its radio.
+pub fn mic_in_use(peer: u64) -> Result<bool> {
+    let en = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    match scan(&en, peer)?.mic {
+        Some(mic) => Ok(!recovery::sessions(&mic)?.is_empty()),
+        None => Ok(false),
+    }
+}
+
+// Ask the paired device's Windows audio driver to reconnect. Never open
+// a capture stream or toggle the service registration.
+pub fn connect_shared() -> Result<()> {
+    let peer = freeclip()?;
+    if radio::connected(peer) == Some(true) {
+        return Ok(());
+    }
+    let en = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    match scan(&en, peer)?.unplugged {
+        Some(endpoint) => request_connection(&en, &endpoint),
+        None => radio::reconnect_hands_free(peer),
+    }
+}
+
+#[test]
+#[ignore = "requests a real Windows FreeClip 2 connection with the shared controller active"]
+fn reconnect_shared_headset() {
+    let _com = Com::new().unwrap();
+    let peer = freeclip().unwrap();
+    assert_eq!(radio::connected(peer), Some(false));
+    connect_shared().unwrap();
+    for _ in 0..80 {
+        if radio::connected(peer) == Some(true) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("Windows did not reconnect");
+}
+
 pub fn wait(peer: u64) -> Result<()> {
     let _com = Com::new()?;
     wait_endpoints(peer, true).map(|_| ())
@@ -257,7 +297,7 @@ fn second_headset_duplex() -> Result<()> {
 fn test_address(value: &str) -> Result<u64> {
     let valid = value.len() == 12 && value.bytes().all(|c| c.is_ascii_hexdigit())
         || value.len() == 17
-            && [b':', b'-'].iter().any(|&sep| {
+            && b":-".iter().any(|&sep| {
                 value.bytes().enumerate().all(|(i, c)| {
                     if i % 3 == 2 {
                         c == sep

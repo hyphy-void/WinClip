@@ -98,9 +98,10 @@ class BridgeTests(unittest.TestCase):
         self.conn = SimpleNamespace(
             handle=7,
             device=SimpleNamespace(
-                connections={7}, host=SimpleNamespace(acl_packet_queue=self.acl)
+                connections={}, host=SimpleNamespace(acl_packet_queue=self.acl)
             ),
         )
+        self.conn.device.connections[7] = self.conn
         self.stream = Mock(
             state=play.avdtp.State.STREAMING,
             rtp_channel=Mock(peer_mtu=895),
@@ -162,12 +163,70 @@ class BridgeTests(unittest.TestCase):
                 self.assertTrue(bridge.desktop_present(src))
             self.assertFalse(bridge.desktop_present(src))
 
+    def test_resident_survives_transient_congestion(self):
+        # Two-fragment frames. Credits stop temporarily then recover between
+        # fragments. Never send a continuation without its first fragment.
+        self.stream.rtp_channel.state = bridge.l2cap.ClassicChannel.State.OPEN
+        self.acl.pending = 101
+        self.src = io.BytesIO(self.src.getvalue() * 2 + b"\0\0")
+        self.stream.rtp_channel.write.side_effect = lambda _: setattr(
+            self.acl, "pending", self.acl.pending + 1
+        )
+
+        def reply(dst, value):
+            bridge_reply(dst, value)
+            if dst.tell() in (4, 10):
+                self.acl.pending = 0
+
+        bridge_reply = bridge.send_word
+        with patch.object(bridge, "send_word", side_effect=reply):
+            result = asyncio.run(
+                bridge.forward(
+                    self.conn, self.stream, self.src, self.dst, resident=True
+                )
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            self.dst.getvalue(),
+            struct.pack("<5H", 895, 100 | bridge.SKIPPED_FRAME, 0, 1, 2),
+        )
+        self.assertEqual(
+            [c.args[0] for c in self.stream.rtp_channel.write.call_args_list],
+            self.packets,
+        )
+
+    def test_resident_recovers_only_media_on_stall_or_link_loss(self):
+        self.stream.rtp_channel.state = bridge.l2cap.ClassicChannel.State.OPEN
+        self.acl.pending = 40
+        self.src = io.BytesIO(self.src.getvalue() * 2)
+        with patch.object(bridge, "time", Mock(monotonic=Mock(side_effect=[0, 5]))):
+            result = asyncio.run(
+                bridge.forward(
+                    self.conn, self.stream, self.src, self.dst, resident=True
+                )
+            )
+        self.assertEqual(result, bridge.MEDIA_LOST)
+        self.assertEqual(
+            self.dst.getvalue(), struct.pack("<3H", 895, 40 | bridge.SKIPPED_FRAME, 40)
+        )
+        self.conn.device.connections.clear()
+        self.src.seek(0)
+        self.assertEqual(
+            asyncio.run(
+                bridge.forward(
+                    self.conn, self.stream, self.src, self.dst, resident=True
+                )
+            ),
+            bridge.MEDIA_LOST,
+        )
+        self.stream.rtp_channel.write.assert_not_called()
+
     def test_no_ack_on_link_loss_or_congestion(self):
         self.conn.device.connections.clear()
         with self.assertRaisesRegex(RuntimeError, "stream ended"):
             asyncio.run(bridge.forward(self.conn, self.stream, self.src, self.dst))
         self.stream.rtp_channel.write.assert_not_called()
-        self.conn.device.connections.add(7)
+        self.conn.device.connections[7] = self.conn
         self.acl.pending = 101
         with self.assertRaisesRegex(RuntimeError, "Congested"):
             asyncio.run(bridge.forward(self.conn, self.stream, self.src, self.dst))

@@ -133,6 +133,7 @@ pub struct Bitrate {
     stable: u32,
     dropped: bool,
     shared_fallback: bool,
+    voice_recovery: Option<u32>,
 }
 impl Bitrate {
     pub fn new(mode: usize) -> Self {
@@ -142,6 +143,9 @@ impl Bitrate {
         }
     }
     pub fn rate(&self) -> i16 {
+        if self.voice_recovery.is_some() {
+            return 320;
+        }
         match self.mode {
             0 if self.shared_fallback => 320,
             0 | 960 if self.high => 960,
@@ -149,7 +153,29 @@ impl Bitrate {
             _ => 320,
         }
     }
+    // The headset's synchronous voice channel reserves airtime before any
+    // queue pressure is visible. Hold music low across short HFP restarts.
+    pub fn prioritize_voice(&mut self, voice: bool) {
+        if crate::SHARED_USB && voice {
+            self.voice_recovery = Some(0);
+        }
+    }
     pub fn observe(&mut self, q: usize, disrupted: bool) {
+        if let Some(clean) = &mut self.voice_recovery {
+            *clean = if q <= 5 && !disrupted { *clean + 1 } else { 0 };
+            if *clean >= 100 {
+                *self = Self {
+                    mode: self.mode,
+                    high: self.mode == 960,
+                    // The same ACL is still up. Repeating the cold-start
+                    // guard here turned a short post-call burst into a
+                    // ten-second 640 kbps hold on a healthy connection.
+                    startup: if self.mode == 960 { NORMAL_START } else { 0 },
+                    ..Self::default()
+                };
+            }
+            return;
+        }
         if !matches!(self.mode, 0 | 960) {
             return;
         }
@@ -182,8 +208,10 @@ impl Bitrate {
             }
         }
         if self.high {
-            if self.mode == 960 && !guarding {
-                return; // fixed mode has completed its startup trial
+            if self.mode == 960 && !guarding && !(crate::SHARED_USB && q >= 32) {
+                // Shared airtime can collapse mid-stream. At 32 pending,
+                // use one RTP packet per frame until two clean seconds.
+                return;
             }
             self.stable = self.stable.saturating_add(1);
             if self.stable >= 4500 {
@@ -326,6 +354,60 @@ fn fixed_960_protects_early_start_then_locks() {
     assert_eq!(b.rate(), 960);
     b.observe(24, false);
     assert_eq!(b.rate(), 960);
+}
+#[test]
+#[cfg(feature = "shared-usb")]
+fn shared_960_recovers_from_sustained_backlog_after_warmup() {
+    let mut fixed = Bitrate::new(960);
+    for _ in 0..1200 {
+        fixed.observe(1, false);
+    }
+    assert_eq!(fixed.rate(), 960);
+    fixed.observe(36, false);
+    assert_eq!(fixed.rate(), 640);
+    for _ in 0..199 {
+        fixed.observe(1, false);
+    }
+    assert_eq!(fixed.rate(), 640);
+    fixed.observe(1, false);
+    assert_eq!(fixed.rate(), 960);
+}
+#[test]
+#[cfg(feature = "shared-usb")]
+fn headset_voice_takes_priority_until_the_queue_recovers() {
+    for (mode, restored) in [(960, 960), (640, 640), (320, 320), (48, 320), (0, 640)] {
+        let mut b = Bitrate::new(mode);
+        for _ in 0..1200 {
+            b.observe(1, false);
+        }
+        for _ in 0..500 {
+            b.prioritize_voice(true);
+            assert_eq!(b.rate(), 320);
+            b.observe(1, false);
+        }
+        for _ in 0..200 {
+            b.prioritize_voice(false);
+            b.observe(8, false);
+            assert_eq!(b.rate(), 320);
+        }
+        for _ in 0..99 {
+            b.observe(1, false);
+            assert_eq!(b.rate(), 320);
+        }
+        b.observe(1, true);
+        for _ in 0..100 {
+            b.observe(1, false);
+        }
+        assert_eq!(b.rate(), restored);
+        if mode == 960 {
+            for _ in 0..5 {
+                b.observe(12, false);
+            }
+            assert_eq!(b.rate(), 960);
+            b.observe(32, false);
+            assert_eq!(b.rate(), 640);
+        }
+    }
 }
 #[test]
 fn lower_modes_do_not_ramp() {

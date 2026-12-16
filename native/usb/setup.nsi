@@ -34,7 +34,7 @@ AllowSkipFiles off
 !define MUI_UNICON "${ROOT}\native\desktop\winclip.ico"
 !define MUI_WELCOMEPAGE_TITLE "安装 ${PRODUCT}"
 !ifdef SHARED_USB
-!define MUI_WELCOMEPAGE_TEXT "请先单独安装 usbip-win2 v0.9.8.1，并按其提示重启。此安装包不含 USBip。请退出其他 WinClip 版本，并在 Windows 中配对一副 FreeClip 2。$\r$\n$\r$\n仅支持 MediaTek MT6639（0489:E110）。安装会为这块适配器注册按需运行的管理员任务，用于切换到微软 WinUSB 和恢复原厂驱动。$\r$\n$\r$\n蓝牙设备会在切换时断开，之后可尝试重连。请备好非蓝牙键鼠。"
+!define MUI_WELCOMEPAGE_TEXT "请先单独安装 usbip-win2 v0.9.8.1，并按其提示重启。此安装包不含 USBip。请退出其他 WinClip 版本，并在 Windows 中配对一副 FreeClip 2。$\r$\n$\r$\n仅支持 MediaTek MT6639（0489:E110）。安装会为这块适配器注册按需运行的管理员任务，用于切换到微软 WinUSB 和恢复原厂驱动。$\r$\n$\r$\nWindows 连上 FreeClip 2 后，WinClip 自动启动 L2HC。切换时蓝牙设备会短暂断开，请备好非蓝牙键鼠。"
 !else
 !define MUI_WELCOMEPAGE_TEXT "请先退出其他 WinClip 版本，并在 Windows 中配对一副 FreeClip 2。仅支持 MediaTek MT6639（0489:E110）。$\r$\n$\r$\n安装会为这块适配器注册按需运行的管理员任务，供 WinClip 切换到微软 WinUSB 和恢复原厂驱动。无需安装 WinClip 内核驱动。$\r$\n$\r$\n播放时独占适配器，其他蓝牙设备会断开。请准备非蓝牙键鼠。原扬声器也可能同时发声，请先调低音量。"
 !endif
@@ -42,7 +42,7 @@ AllowSkipFiles off
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "${PRODUCT}已安装"
 !ifdef SHARED_USB
-!define MUI_FINISHPAGE_TEXT "打开「${PRODUCT}」，点击「连接耳机」。在 Windows 音量合成器中为应用选择「WinClip L2HC」。$\r$\n$\r$\n请先暂停播放再停止 L2HC。蓝牙共享会在托盘继续运行。首次接管、结束共享或退出服务时其他蓝牙设备会短暂断开。"
+!define MUI_FINISHPAGE_TEXT "暂停播放，打开「${PRODUCT}」。Windows 连上 FreeClip 2 后将自动启动 L2HC。在 Windows 音量合成器中为应用选择「WinClip L2HC」。$\r$\n$\r$\n默认输出由 Windows 管理。开启共享、结束共享或退出服务时，其他蓝牙设备会短暂断开。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本版本的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
 !else
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「WinClip 用户态版」，点击「连接耳机」开始镜像。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。要恢复 Windows 蓝牙，请点击「停止镜像」或从托盘退出服务。"
