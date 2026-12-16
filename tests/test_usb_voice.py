@@ -136,6 +136,8 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
         reply = await asyncio.wait_for(task, 1)
         self.assertEqual(REPLY.unpack_from(reply), (3, 8, 0, 5, 42, 3, 1))
         self.assertEqual(reply[48:53], b"12345")
+        self.assertEqual(self.usb.voice.rx_bytes, 5)
+        self.assertEqual(self.usb.voice.bad_slots, 1)
         self.assertEqual(
             list(ISO.iter_unpack(reply[53:])),
             [(0, 17, 3, 0), (17, 17, 0, -84), (34, 17, 2, 0)],
@@ -155,6 +157,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         b.finish([(0, data[22:])])
         self.assertEqual(await asyncio.wait_for(task, 1), b"")
+        self.assertEqual(self.usb.voice.tx_bytes, 39)
         self.assertFalse(self.sent)
 
     async def test_unlink_and_disconnect_release_only_voice(self):
@@ -207,6 +210,18 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
         await self.usb.transfer(ACL_OUT, 5, acl, ())
         self.assertEqual(self.sent, [b"\2" + acl])
         self.handle.resetDevice.assert_not_called()
+
+    async def test_voice_summary_only_once_while_cancelling(self):
+        await self.start()
+        task = asyncio.create_task(self.usb.transfer(SCO_IN, 17, b"", (17,)))
+        await asyncio.sleep(0)
+        with self.assertLogs("usb_voice", "INFO") as logs:
+            self.usb.on_packet(DISCONNECT)
+            await self.usb.voice.reset()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Voice stop alt=2", logs.output[0])
+        with self.assertRaises(Stall):
+            await task
 
     async def test_interface_selection_and_claim_failure(self):
         bad = mock_transport([], interval=1, speed=usb1.SPEED_HIGH)

@@ -155,6 +155,6 @@ def main():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR)
-    logging.getLogger("usb_voice").setLevel(logging.WARNING)
+    logging.getLogger("usb_voice").setLevel(logging.INFO)
     with redirect_stdout(sys.stderr):
         main()

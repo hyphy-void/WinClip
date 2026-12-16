@@ -26,6 +26,8 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 2. 按[设备编号说明](docs/usb-id-request/README.md)核实两个标识的分配依据，用 `-SharedUsb -ForDistribution` 和已分配的两组编号重建。检查独立生成的 `WinClip-Shared-Candidate-Setup.exe` 和候选目录，确认包内没有自研驱动、固件、USBip 客户端、配对信息或日志。验证独立安装的 USBip 版本、签名与卸载入口。
 3. 在目标 Windows 环境安装候选包，用 `tests/shared-usb.ps1 -Player "$env:ProgramFiles\WinClipUSB\WinClip.exe" -Seconds 300 -Cycles 3 -CheckCalls` 复测。另测双路有声输出、持续播放、耳机重连、通话与返回、故障恢复、睡眠唤醒和卸载。麦克风实测须事先征得使用者同意。记录设备、驱动版本、时长、丢帧、剩余队列、异常及复现步骤。验证普通用户启动不弹 UAC，停止后无虚拟设备，卸载后保留原配对和独立的 USBip 安装。
 
+安装后运行 `& tests/shared-install.ps1 -Payload $candidateDirectory`，传入本次生成的候选目录。它只读核对文件哈希、任务和卸载入口。再核对 `build/usb-sources/` 下与本次候选目录同名的源码目录及其摘要。共享版安装包和对应源码需要一起交付。
+
 ## 原版发布顺序
 
 1. 更新 CHANGELOG.md 和版本。检查工作区，确认没有录音、配对资料、日志或本机配置。提交到 main 后等待 Windows 工作流成功。

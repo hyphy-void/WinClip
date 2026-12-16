@@ -50,6 +50,11 @@ try {
     if ($packages) { throw "Unexpected driver or BlueCaster component in user-mode output: $packages" }
     $env:Path = $oldPath
     & $py "$PSScriptRoot/usb_notices.py" "$freeze/work/bridge" $OutputDirectory
+    if ($env:WINCLIP_AUDIO_USB_ID) {
+        $sourceArgs = @($OutputDirectory, "$freeze/work/bridge/PYZ-00.toc")
+        if ($Offline) { $sourceArgs += '--offline' }
+        & $py "$PSScriptRoot/usb_sources.py" @sourceArgs
+    }
 } finally {
     $env:Path = $oldPath
     Pop-Location

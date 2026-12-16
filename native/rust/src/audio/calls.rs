@@ -294,16 +294,17 @@ fn test_address_must_be_explicit() {
 
 #[cfg(test)]
 fn check_audio(expect_freeclip: bool, duplex: bool) -> Result<()> {
-    fn open(device: &IMMDevice) -> Result<(IAudioClient, usize)> {
+    fn open(device: &IMMDevice) -> Result<(IAudioClient, usize, u32)> {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             let stride = (*format).nBlockAlign as usize;
+            let rate = (*format).nSamplesPerSec;
             let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, format, None);
             CoTaskMemFree(Some(format.cast()));
             init?;
-            ensure!(stride > 0);
-            Ok((client, stride))
+            ensure!(stride > 0 && rate > 0);
+            Ok((client, stride, rate))
         }
     }
     let _com = Com::new()?;
@@ -342,27 +343,41 @@ fn check_audio(expect_freeclip: bool, duplex: bool) -> Result<()> {
     unsafe {
         // Start the input first so Windows can negotiate HFP before opening
         // the unified playback stream.
-        let (input, stride) = open(&microphone)?;
+        let (input, stride, _) = open(&microphone)?;
         let capture: IAudioCaptureClient = input.GetService()?;
+        let starting = Instant::now();
         input.Start()?;
-        std::thread::sleep(Duration::from_millis(100));
+        while capture.GetNextPacketSize()? == 0 {
+            ensure!(
+                starting.elapsed() < Duration::from_secs(3),
+                "No WASAPI microphone packets before opening playback"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("input_start_ms={}", starting.elapsed().as_millis());
         let playback = if duplex {
-            let (output, _) = open(&speaker.unwrap())?;
+            let (output, _, rate) = open(&speaker.unwrap())?;
             let render: IAudioRenderClient = output.GetService()?;
+            let clock: IAudioClock = output.GetService()?;
             let frames = output.GetBufferSize()?;
             render.GetBuffer(frames)?;
             render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             output.Start()?;
-            Some((output, render, frames))
+            Some((output, render, frames, rate, clock))
         } else {
             None
         };
         let start = Instant::now();
-        let (mut played, mut received, mut silent) = (0, 0, 0);
+        let (mut played, mut received, mut silent, mut live) = (0, 0, 0, 0);
         while start.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(10));
-            if let Some((output, render, frames)) = &playback {
-                let free = frames - output.GetCurrentPadding()?;
+            if let Some((output, render, frames, rate, _)) = &playback {
+                // A profile switch can flush padding. Limit writes to real time
+                // and check the render clock independently of accepted buffers.
+                let due = (start.elapsed().as_secs_f64() * f64::from(*rate)) as u32;
+                let free = frames
+                    .saturating_sub(output.GetCurrentPadding()?)
+                    .min(due.saturating_sub(played));
                 if free > 0 {
                     render.GetBuffer(free)?;
                     render.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
@@ -373,6 +388,10 @@ fn check_audio(expect_freeclip: bool, duplex: bool) -> Result<()> {
                 let (mut data, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);
                 capture.GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
                 received += n;
+                // The first read can drain samples buffered before render started.
+                if start.elapsed() >= Duration::from_millis(250) {
+                    live += n;
+                }
                 // Count zeros in place. Never copy, log or send any input samples.
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     silent += n;
@@ -386,13 +405,20 @@ fn check_audio(expect_freeclip: bool, duplex: bool) -> Result<()> {
                 capture.ReleaseBuffer(n)?;
             }
         }
-        if let Some((output, _, _)) = playback {
+        if let Some((output, _, _, rate, clock)) = playback {
+            let mut position = 0;
+            clock.GetPosition(&mut position, None)?;
             output.Stop()?;
+            let frequency = clock.GetFrequency()?;
+            ensure!(frequency > 0, "Invalid Windows audio clock frequency");
+            let elapsed_ms = position * 1000 / frequency;
+            println!("render_rate={rate} render_clock_ms={elapsed_ms}");
+            ensure!(elapsed_ms > 0, "Windows render clock did not advance");
         }
         input.Stop()?;
-        println!("rendered={played} mic_frames={received} silent={silent}");
+        println!("submitted={played} mic_frames={received} silent={silent} live={live}");
         ensure!(
-            (!duplex || played > 0) && received > 0 && received > silent,
+            (!duplex || played > 0) && live > 0 && received > silent,
             "Windows audio stream did not advance or the microphone remained silent"
         );
     }

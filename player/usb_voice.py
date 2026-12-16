@@ -88,6 +88,7 @@ class Voice:
         self.active = 0
         self.configured = 0
         self.generation = 0
+        self.rx_bytes = self.tx_bytes = self.bad_slots = 0
         self.draining = False
         self.available = True
         self.handle.claimInterface(1)
@@ -113,6 +114,18 @@ class Voice:
             transfer.cancel()
 
     def stop(self):
+        # A disconnect and a subsequent SET_INTERFACE can overlap while
+        # cancellations are in flight. Report this stream only once.
+        if self.active and not self.draining:
+            LOG.info(
+                "Voice stop alt=%d rx_bytes=%d tx_bytes=%d bad_slots=%d pending=%d",
+                self.active,
+                self.rx_bytes,
+                self.tx_bytes,
+                self.bad_slots,
+                len(self.pending),
+            )
+            self.rx_bytes = self.tx_bytes = self.bad_slots = 0
         self.generation += 1
         self.draining = True
         for transfer in self.pending:
@@ -217,6 +230,7 @@ class Voice:
                     self.handle.setInterfaceAltSetting(1, setting)
                     self.configured = setting
                 self.active = alt
+                LOG.info("Voice start alt=%d", alt)
             if self.active != alt:
                 raise Stall
             if incoming:
@@ -239,7 +253,10 @@ class Voice:
                 if status != usb1.TRANSFER_COMPLETED:
                     raise RuntimeError(f"ISO completion status {status}")
                 if incoming:
+                    self.rx_bytes += sum(len(packet) for packet in packets if packet)
+                    self.bad_slots += packets.count(None)
                     return IsoPackets(packets)
+            self.tx_bytes += len(data)
             return b""
         except (usb1.USBError, RuntimeError, ValueError) as exc:
             self.available = False

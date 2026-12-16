@@ -25,6 +25,20 @@ import play
 import usb_session
 
 
+def setUpModule():
+    # Keep real Win32 contention semantics without locking a live radio.
+    create = launch.win32event.CreateMutex
+
+    def test_mutex(security, owned, name):
+        if name == r"Global\WinClip.WinUSB":
+            name = rf"Local\WinClip.Test.WinUSB.{os.getpid()}"
+        return create(security, owned, name)
+
+    unittest.enterModuleContext(
+        patch.object(launch.win32event, "CreateMutex", new=test_mutex)
+    )
+
+
 class BridgeTests(unittest.TestCase):
     def test_installed_task_releases_on_failure_and_can_restore_only(self):
         import threading
