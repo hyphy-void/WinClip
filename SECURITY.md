@@ -1,6 +1,6 @@
 # WinClip 安全与隐私
 
-WinClip 是独立项目，未经设备厂商认证。当前用户态安装包为 `WinClip-UserMode-Setup.exe`，尚未签名。安装前请核对发布页的 SHA-256，阅读[使用与恢复说明](native/usb/README.md)、[Code signing policy](CODE_SIGNING.md) 和[隐私政策](PRIVACY.md)。
+WinClip 是独立项目，未经设备厂商认证。当前安装包为 `WinClip-x64-Setup.exe`，尚未签名。安装前请核对发布页的 SHA-256，阅读[使用与恢复说明](native/usb/README.md)、[Code signing policy](CODE_SIGNING.md) 和[隐私政策](PRIVACY.md)。
 
 ## 旧双驱动版本
 

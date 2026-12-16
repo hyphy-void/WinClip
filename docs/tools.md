@@ -2,7 +2,7 @@
 
 [返回 WinClip 桌面版](../README.md) · [独立 C 编码器](#独立-c-编码器) · [WAV 转 L2HC](#wav-转-l2hc) · [蓝牙能力探测](#windows-蓝牙能力探测)
 
-以下命令均从仓库根目录运行。WinUSB 版独占蓝牙适配器，请先退出桌面版，准备非蓝牙键鼠。
+以下命令均从仓库根目录运行。旧版 `L2HC.cmd` 独占蓝牙适配器，请先退出桌面版，准备非蓝牙键鼠。早期方案比较和 Winsock 实测见[蓝牙与音频方案调查](../native/user-mode-research.md)。
 
 ## 首次构建播放器
 
@@ -16,7 +16,7 @@
 构建完成后，双击 **L2HC.cmd**，允许驱动切换，等到出现 `START accepted` 和 `Windows loopback` 后播放音乐。按 **Q** 停止，允许驱动恢复，等到出现 `Restored` 再关闭窗口。
 
 - 本版本面向一副在 Windows 已配对、名称为 HUAWEI FreeClip 2 的耳机，以及 MediaTek MT6639 蓝牙接口 `0489:E110 / MI_00`。仅验证了这组硬件。
-- 运行时临时将这块蓝牙接口切换到微软 WinUSB。其他使用该适配器的蓝牙设备会断开。通过 Bumble 用户态蓝牙栈播放，Windows 音频设置中不会新增 L2HC 输出设备。
+- 运行时临时将这块蓝牙接口切换到微软 WinUSB。其他使用该适配器的蓝牙设备会断开。通过 Bumble 播放，Windows 音频设置中不会新增 L2HC 输出设备。
 - 使用 WASAPI 回环采集启动时的默认播放设备，原扬声器可能同时发声。默认发送增益为 25%，请从小音量开始。播放器不更改 Windows 音量，不采集麦克风。要只在耳机播放本地文件，可使用 WAV 模式。
 - 不要直接关闭窗口。若异常退出，先确认播放器进程已经结束，再在项目目录运行 `.\L2HC.cmd --restore`。恢复前请保留构建目录和 `%LOCALAPPDATA%\L2HC\restore.json`。
 - 独立栈的配对以当前 Windows 用户的 DPAPI 加密保存在 `%LOCALAPPDATA%\L2HC\pairing.dpapi`。重新配对后若要更新 Windows 的对应记录，可显式加 `--sync`。该选项在恢复时将这副耳机的新配对通过本地临时文件交给 BlueCaster 辅助程序，结束后删除临时文件。不同步时 Windows 可能需要重新配对。

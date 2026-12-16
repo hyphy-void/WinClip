@@ -13,7 +13,7 @@ fn command() -> Result<Command> {
     let path = std::env::current_exe()?
         .with_file_name("usb")
         .join("bridge.exe");
-    ensure!(path.is_file(), "缺少用户态蓝牙组件 usb/bridge.exe");
+    ensure!(path.is_file(), "缺少 WinClip 蓝牙组件 usb/bridge.exe");
     std::fs::create_dir_all(home())?;
     let log = std::fs::OpenOptions::new()
         .append(true)

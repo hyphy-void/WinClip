@@ -1,4 +1,6 @@
-# WinClip · Windows 托盘与安装程序
+# WinClip 旧版 Python 托盘与安装程序
+
+本页仅适用于 `WinClip-Python-Setup.exe`。安装[当前版本](../usb/README.md)无需更改 Windows 驱动签名设置。
 
 在已配对一副 HUAWEI FreeClip 2 的 Windows 11 x64 电脑上使用。安装包包含 L2hcBth 和 L2hcAudio 两个未签名驱动。请先按[一次性启动说明](../install/README.md)选择「禁用驱动程序强制签名」。普通重启后该选项失效。
 

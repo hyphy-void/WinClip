@@ -1,6 +1,6 @@
 # L2HC Audio 播放端点
 
-这是[桌面版](../desktop/README.md)与原生播放器默认使用的虚拟扬声器。
+此虚拟扬声器供[旧双驱动版](../README.md#旧双驱动版)使用。当前 WinClip 使用 [Windows 自带的 USB Audio 2.0 驱动](../usb/README.md#从旧版虚拟耳机升级)，无需安装 L2hcAudio。
 
 该实验驱动面向 x64 Windows 11 22H2 及以上版本。使用 [Microsoft SysVAD](https://github.com/microsoft/Windows-driver-samples/tree/bc620750290b6bd463a8168ade5e54255ab9cac7/audio/sysvad) 的 PortCls、WaveRT 和拓扑实现。构建脚本锁定提交，在 `build/audio-src` 检出干净源码，并在生成的副本中排除八个仅用于硬件旁路的分支。上游源码采用 [MS-PL](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/LICENSE)，分发时请随附构建输出 `build/audio/SysVAD-LICENSE.txt`。
 
@@ -20,7 +20,7 @@
 
 - 唯一播放端点显示名含 `L2HC Audio`，只接受双声道 96 kHz PCM，每样本 32 位容器、24 位有效数据。不创建麦克风、硬件回环、卸载或其他演示端点。未链接示例的 WAV 文件写入器。
 - [Windows 共享模式回环](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording) 在无硬件回环引脚时复制音频引擎的混音。使用非独占播放，编码器进程须在交互用户会话运行。受保护内容和独占流可能无法回环。该独立软件端点不会自行随耳机连接启停。
-- 用户态 `native.audio.endpoint.async_frames(gain=1.0, endpoint_id=None, stats=None)` 每次产生 5760 字节的 PCM24 LE 交错双声道数据。调用者应在退出时执行 `aclose()`。缓冲最多 8 帧，多余的旧帧会丢弃并计入可选字典的 `capture_drops`。若不存在或有多个匹配播放端点，则拒绝采集。可用 `endpoint_id` 精确选择。
+- `native.audio.endpoint.async_frames(gain=1.0, endpoint_id=None, stats=None)` 每次产生 5760 字节的 PCM24 LE 交错双声道数据。调用者应在退出时执行 `aclose()`。缓冲最多 8 帧，多余的旧帧会丢弃并计入可选字典的 `capture_drops`。若不存在或有多个匹配播放端点，则拒绝采集。可用 `endpoint_id` 精确选择。
 
 ## 装机后验证
 

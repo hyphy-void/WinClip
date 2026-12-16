@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>让 HUAWEI FreeClip 系列在 Windows 上也能用 L2HC 听歌。</strong><br>
-  用户态版本 · 96 kHz / 24 bit · 最高 960 kbps · 无需刷耳机固件
+  96 kHz / 24 bit · 最高 960 kbps · 无需刷耳机固件
 </p>
 
 <p align="center">
@@ -25,13 +25,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/winclip-dark.png">
-    <img src="docs/winclip-light.png" width="560" alt="WinClip 用户态版本主界面，显示 FreeClip 2 音量和最近两分钟的实时码率">
+    <img src="docs/winclip-light.png" width="560" alt="WinClip 主界面，显示 FreeClip 2 音量和最近两分钟的实时码率">
   </picture>
 </p>
 
 ## 🎧 好音质，少折腾
 
-WinClip 默认使用用户态版本。像平时一样在 Windows 里连接 FreeClip，选择名称带 **(L2HC)** 的耳机输出，就能听歌、追剧或打游戏。
+在 Windows 蓝牙设置中连接 FreeClip，再把声音输出切换到名称带 **(L2HC)** 的耳机。想让其他应用继续用扬声器，可以只在音量合成器里切换音乐播放器的输出。
 
 - **🔗 自动连接**　耳机出盒并连上 Windows 后，WinClip 自动启用 L2HC。关闭主窗口后，音乐继续播放。
 - **🎛️ 音量同步**　耳机手势、Windows 播放设备和 WinClip 滑块同步调节媒体音量，默认开启听力保护。
@@ -52,20 +52,13 @@ WinClip 默认使用用户态版本。像平时一样在 Windows 里连接 FreeC
 ## 🚀 第一次使用
 
 > [!IMPORTANT]
-> 用户态版本的正式安装包名为 `WinClip-UserMode-Setup.exe`。在[发布页](https://github.com/hyphy-void/WinClip/releases)提供该文件前，请按下方步骤从源码构建。本地默认构建使用[非唯一的 USB 测试编号](docs/usb-id-request/README.md)，请勿分发。安装包尚未签名。首次启用和恢复原厂蓝牙时，同一适配器上的其他设备会短暂断开，请备好非蓝牙键鼠。
+> **当前版本仅提供源码。** [发布页](https://github.com/hyphy-void/WinClip/releases)中 v0.1.0 和 v0.1.1 的 `WinClip-Setup.exe` 是旧版安装包。按下方指南生成的安装包尚未签名，使用[临时测试编号](docs/usb-id-request/README.md)，仅供本机测试，请勿分发。
 
-**1. 配对耳机**　在 Windows 蓝牙设置中只保留一副已配对的 FreeClip，保留默认蓝牙名称。升级前先退出 WinClip，卸载已安装的旧版本。
+1. **配对耳机。** 请仅配对一副 FreeClip，并保留默认蓝牙名称。升级前先退出并卸载旧版 WinClip。
+2. **构建并安装。** [下载源码](https://github.com/hyphy-void/WinClip/archive/refs/heads/main.zip)并解压，按[构建指南](native/usb/README.md#从源码构建)生成安装包，以管理员身份运行 `build\WinClip-x64-Setup.exe`。安装器会按需下载并验证 USBip。首次安装 USBip 后请手动重启。
+3. **连接并播放。** 打开 WinClip，在 Windows 中连接耳机。看到「L2HC 已启用」后，在声音设置中选择 **HUAWEI FreeClip 2 (L2HC)**，先调低音量再播放。实际名称随耳机型号变化。
 
-**2. 构建安装包**　按[构建说明](native/usb/README.md#从源码构建)准备环境，解压源码后，在项目根目录用 PowerShell 7.4 或更高版本运行
-
-```powershell
-.\setup.cmd
-if ($LASTEXITCODE -eq 0) { .\native\rust\build.ps1 }
-```
-
-**3. 安装 WinClip**　以管理员权限运行 `build\WinClip-UserMode-Setup.exe`。安装器会检查 USBip，缺少时会下载并验证官方客户端和虚拟 USB 总线驱动。首次安装 USBip 后请手动重启。无需安装 WinClip 自研内核驱动或开启测试签名。
-
-**4. 选择播放设备**　打开「WinClip 用户态版本」，在 Windows 中连接耳机。看到「L2HC 已启用」后，在声音设置或音量合成器中选择 **HUAWEI FreeClip 2 (L2HC)**，先调低音量再播放。实际名称随耳机型号变化。
+> 启用 WinClip 或恢复原厂蓝牙时，同一适配器上的其他设备会短暂断开。请提前备好有线键鼠或其他输入设备。
 
 **想切回普通蓝牙？** 右键点击托盘图标，选择「退出服务」。WinClip 会移除虚拟输出并恢复原厂蓝牙驱动，保留 Windows 配对。遇到异常请查看[恢复步骤](native/usb/README.md#恢复原厂蓝牙)。
 
@@ -84,8 +77,8 @@ if ($LASTEXITCODE -eq 0) { .\native\rust\build.ps1 }
 
 ---
 
-📚 [用户态版本使用说明](native/usb/README.md) · [构建与发布](RELEASING.md) · [开发工具](docs/tools.md)
+📚 [安装、使用与恢复](native/usb/README.md) · [构建与发布](RELEASING.md) · [开发工具](docs/tools.md)
 
-[Code signing policy（代码签名政策）](CODE_SIGNING.md) · [隐私政策](PRIVACY.md)
+[代码签名政策](CODE_SIGNING.md) · [隐私政策](PRIVACY.md)
 
 WinClip 是独立开源项目，与华为无隶属或授权关系。感谢 [L2HC-native-linux](https://github.com/darakcheeff/L2HC-native-linux) 提供 C 编码器。详见 [MIT 许可证](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。

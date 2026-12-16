@@ -53,7 +53,7 @@ jobs:
         run: ./tests/install.ps1 -Installer build/rust/WinClip-Setup.exe
 
   user-mode:
-    name: WinClip user-mode (default)
+    name: WinClip (Windows x64)
     outputs:
       manifest: ${{ steps.stage.outputs.manifest }}
     runs-on: windows-2025
@@ -86,7 +86,7 @@ jobs:
           if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
           $nsis >> $env:GITHUB_PATH
           rustup default stable-x86_64-pc-windows-msvc
-      - name: Prepare and test user-mode dependencies
+      - name: Prepare and test WinClip dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
@@ -98,7 +98,7 @@ jobs:
           $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
           & native/rust/build.ps1 -VerifySources
           & tests/shared-signing.ps1
-      - name: Build and audit user-mode release assets
+      - name: Build and audit WinClip release assets
         id: stage
         if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
-          name: WinClip-user-mode-windows-x64
+          name: WinClip-windows-x64
           path: build/release-assets/
           if-no-files-found: error
           compression-level: 0
@@ -143,14 +143,14 @@ jobs:
           current=$(gh api "$api/git/matching-refs/tags/$tag" --jq '.[] | select(.ref == "refs/tags/shared-rolling") | .object.sha')
           if [[ -z "$current" ]]; then
             gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "WinClip 用户态版本 · 源码" --notes-file "$notes"
+              --title "WinClip · 源码" --notes-file "$notes"
           else
             ready=$(gh api "$api/releases/tags/$tag" --jq '.prerelease and (.draft | not) and (.assets | length == 0)')
             [[ "$ready" == true ]]
             if [[ "$current" != "$GITHUB_SHA" ]]; then
               gh api -X PATCH "$api/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=false
             fi
-            gh release edit "$tag" --prerelease --latest=false --title "WinClip 用户态版本 · 源码" --notes-file "$notes"
+            gh release edit "$tag" --prerelease --latest=false --title "WinClip · 源码" --notes-file "$notes"
           fi
 
   release:
@@ -162,7 +162,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: WinClip-user-mode-windows-x64
+          name: WinClip-windows-x64
           path: dist
       - name: Verify assets, then publish the tagged build
         env:
@@ -175,11 +175,11 @@ jobs:
           printf '%s  SHA256SUMS.txt\n' "$MANIFEST" | sha256sum --check --strict
           sha256sum --check --strict SHA256SUMS.txt
           mapfile -t files < <(cut -c 67- SHA256SUMS.txt)
-          [[ -f WinClip-UserMode-Setup.exe && ! -e WinClip-Setup.exe ]]
+          [[ -f WinClip-x64-Setup.exe && ! -e WinClip-Setup.exe ]]
           cat > ../notes.md <<EOF
-          Windows 11 x64 · WinClip 用户态版本 · MediaTek MT6639 · FreeClip 2
+          Windows 11 x64 · WinClip · MediaTek MT6639 · FreeClip 2
 
-          下载 **WinClip-UserMode-Setup.exe**，用 SHA256SUMS.txt 核对哈希。安装包尚未签名。
+          下载 **WinClip-x64-Setup.exe**，用 SHA256SUMS.txt 核对哈希。安装包尚未签名。
           升级前请退出并卸载旧版。安装需要管理员权限，会检查 USBip，缺少时下载并验证官方客户端与虚拟 USB 总线驱动。首次安装 USBip 后请手动重启。
           蓝牙切换期间其他设备会短暂断开，请备好非蓝牙键鼠。请先阅读[使用与恢复说明](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/native/usb/README.md)和[版本变更](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/CHANGELOG.md)。
 
@@ -187,7 +187,7 @@ jobs:
 
           其余附件包含校验清单、许可与政策说明，以及 Qt Base、libusb 和 libusb1 对应源码。
           EOF
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "WinClip 用户态版本 $GITHUB_REF_NAME" --notes-file ../notes.md SHA256SUMS.txt "${files[@]}"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "WinClip $GITHUB_REF_NAME" --notes-file ../notes.md SHA256SUMS.txt "${files[@]}"
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
 
   verify-release:
@@ -198,7 +198,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify the public user-mode installer, USB IDs and all release assets
+      - name: Verify the public WinClip installer, USB IDs and all release assets
         env:
           RELEASE_BLUETOOTH_USB_ID: ${{ vars.WINCLIP_BLUETOOTH_USB_ID }}
           RELEASE_AUDIO_USB_ID: ${{ vars.WINCLIP_AUDIO_USB_ID }}

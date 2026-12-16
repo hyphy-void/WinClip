@@ -12,10 +12,10 @@ $expectedIds = & "$root/native/rust/usb-ids.ps1" -SharedUsb -ForDistribution:([b
     -BluetoothUsbId $BluetoothUsbId -AudioUsbId $AudioUsbId
 $payload = $DistributionPayload ? $DistributionPayload : "$root/build/shared-usb"
 $audit = "$root/build/shared-audit/$(Split-Path -Leaf $payload)"
-$name = $DistributionPayload ? 'WinClip-UserMode-Candidate-Setup.exe' : 'WinClip-UserMode-Setup.exe'
+$name = $DistributionPayload ? 'WinClip-x64-Candidate-Setup.exe' : 'WinClip-x64-Setup.exe'
 $setup = "$root/build/$name"
-if ((Get-Item -LiteralPath $setup).VersionInfo.FileDescription -cne 'WinClip 用户态版本安装程序') {
-    throw 'Default installer must be the WinClip user-mode build.'
+if ((Get-Item -LiteralPath $setup).VersionInfo.FileDescription -cne 'WinClip 安装程序') {
+    throw 'Unexpected WinClip installer description.'
 }
 $report = Get-Content -Raw -LiteralPath "$audit/signing-scope.json" | ConvertFrom-Json
 $expected = [ordered]@{

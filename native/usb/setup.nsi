@@ -6,7 +6,7 @@ RequestExecutionLevel admin
 !define DEST "$PROGRAMFILES64\WinClipUSB"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinClipUSB"
 !ifdef SHARED_USB
-  !define PRODUCT "WinClip 用户态版本"
+  !define PRODUCT "WinClip"
   !ifdef SHARED_CANDIDATE
     !define SOURCE_DIR "${SHARED_CANDIDATE}"
   !else
@@ -23,7 +23,7 @@ Name "${PRODUCT}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "ProductName" "WinClip"
-VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT}安装程序"
+VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) 2026 darakcheeff"
 OutFile "${OUTFILE}"
@@ -45,13 +45,13 @@ Var RestartHint
 !endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TITLE "${PRODUCT}已安装"
+!define MUI_FINISHPAGE_TITLE "已安装 ${PRODUCT}"
 !ifdef SHARED_USB
 !define MUI_FINISHPAGE_TEXT "$RestartHint暂停播放，打开「${PRODUCT}」。Windows 连上耳机后将自动启动 L2HC。在 Windows 音量合成器中为应用选择名称带有 (L2HC) 的耳机。$\r$\n$\r$\n默认输出由 Windows 管理。开启共享、结束共享或退出服务时，其他蓝牙设备会短暂断开。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本版本的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
 !else
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「${PRODUCT}」，点击「连接耳机」开始镜像。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。要恢复 Windows 蓝牙，请点击「停止镜像」或从托盘退出服务。"
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止镜像并退出 WinClip。卸载会移除用户态版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置和日志。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止镜像并退出 WinClip。卸载会移除镜像版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置和日志。"
 !endif
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -172,13 +172,20 @@ Section
   ClearErrors
   ReadRegStr $0 HKLM "${KEY}" "InstallLocation"
   IfErrors +2
-    Abort "请先退出并卸载已安装的 WinClip 用户态版本或镜像版。"
+    Abort "请先从托盘退出 WinClip，然后在 Windows「已安装的应用」中卸载旧版。"
   IfFileExists "${LINK}" 0 +2
     Abort "开始菜单已存在同名快捷方式，请先检查现有安装。"
+  !ifdef SHARED_USB
+    ; Older installers created a per-user shortcut. Leave it to their uninstaller.
+    SetShellVarContext current
+    IfFileExists "${LINK}" 0 +2
+      MessageBox MB_OK|MB_ICONINFORMATION "当前用户的开始菜单已有 WinClip 快捷方式，可能仍会打开旧版。安装后可从 $INSTDIR\WinClip.exe 启动新版。" /SD IDOK
+    SetShellVarContext all
+  !endif
   ; Require a new directory inheriting the protected Program Files ACL.
   System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR", p 0) i.r0'
   ${If} $0 == 0
-    Abort "无法创建独立目录 $INSTDIR。请先卸载旧的用户态版，不会覆盖已有目录。"
+    Abort "无法创建独立目录 $INSTDIR。请先卸载旧版 WinClip。安装程序不会覆盖已有目录。"
   ${EndIf}
   StrCpy $Created 1
   ClearErrors
@@ -232,7 +239,7 @@ Section "Uninstall"
   !insertmacro Prepare
   ReadRegStr $0 HKLM "${KEY}" "InstallLocation"
   ${If} $0 != $INSTDIR
-    Abort "未找到匹配的用户态版安装记录，已保留程序。"
+    Abort "未找到匹配的 WinClip 安装记录，已保留程序。"
   ${EndIf}
   !define INSPECT
   !insertmacro PayloadFiles

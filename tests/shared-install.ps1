@@ -9,12 +9,13 @@ $ErrorActionPreference = 'Stop'
 $root = "$env:ProgramW6432\WinClipUSB"
 $Payload = (Resolve-Path -LiteralPath $Payload).Path
 $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinClipUSB'
-if ($entry.DisplayName -notin 'WinClip 用户态版本','WinClip 用户态候选版' -or
+if ($entry.DisplayName -cne 'WinClip' -or
     $entry.InstallLocation -ne $root -or $entry.UninstallString -ne ('"' + $root + '\Uninstall.exe"')) {
     throw 'Unexpected shared USB registration'
 }
+$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'WinClip.lnk'
 foreach ($path in @(
-    "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\$($entry.DisplayName).lnk"
+    $shortcut
     "$root\Uninstall.exe"
     "$root\WinClip.exe"
     "$root\usb\bridge.exe"
@@ -25,6 +26,10 @@ foreach ($path in @(
     "$env:ProgramW6432\USBip\unins000.exe"
 )) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+}
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+if ($link.TargetPath -ne "$root\WinClip.exe" -or $link.Arguments) {
+    throw 'Unexpected WinClip Start menu shortcut target or arguments'
 }
 $task = Get-ScheduledTask -TaskName 'WinClip-UsbSession-v1' -TaskPath '\'
 if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne "$root\usb\winclip-usb.exe" -or

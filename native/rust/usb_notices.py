@@ -228,7 +228,7 @@ def main(work, payload, strict=False):
     (notices / "SHA256SUMS.txt").write_text("\n".join(hashes) + "\n", encoding="utf8")
     findings = "\n".join(f"- {item}" for item in review) or "未检测到缺失的包许可文本。"
     (notices / "Review.md").write_text(
-        f"""# 用户态 USB 组件的许可核对记录
+        f"""# WinClip USB 组件的许可核对记录
 
 此为本地构建清单，分发授权及源码交付仍需核实。
 

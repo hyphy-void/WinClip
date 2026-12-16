@@ -11,7 +11,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path "$PSScriptRoot/..").Path
 $ids = & "$root/native/rust/usb-ids.ps1" -SharedUsb -ForDistribution `
     -BluetoothUsbId $BluetoothUsbId -AudioUsbId $AudioUsbId
-$installer = 'WinClip-UserMode-Setup.exe'
+$installer = 'WinClip-x64-Setup.exe'
 $sources = 'qtbase-everywhere-src-6.10.2.tar.xz','libusb-1.0.29.tar.bz2','libusb1-3.4.0.tar.gz'
 $notices = 'Rust-LICENSES.txt','THIRD_PARTY_NOTICES.md','CODE_SIGNING.md','PRIVACY.md'
 $files = @($installer,'SECURITY.md') + $notices + $sources
@@ -21,14 +21,14 @@ if ($Stage) {
     if ($Version -cne (& "$root/native/version.ps1")) { throw 'Wrong release version' }
     # Only a fresh runner with a single candidate can stage release assets.
     $builds = @(Get-ChildItem -LiteralPath "$root/build/shared-usb-candidate" -Directory)
-    if ($builds.Count -ne 1) { throw 'Expected exactly one user-mode distribution build' }
+    if ($builds.Count -ne 1) { throw 'Expected exactly one WinClip distribution build' }
     $payload = $builds[0].FullName
     & "$PSScriptRoot/shared-signing.ps1" -DistributionPayload $payload `
         -BluetoothUsbId $ids.bluetooth -AudioUsbId $ids.audio
     $sourceDir = "$root/build/usb-sources/$($builds[0].Name)"
     $sourceHashes = Get-Content -LiteralPath "$sourceDir/SHA256SUMS.txt"
     $dir = (New-Item -ItemType Directory -Path "$root/build/release-assets").FullName
-    Copy-Item -LiteralPath "$root/build/WinClip-UserMode-Candidate-Setup.exe" -Destination "$dir/$installer"
+    Copy-Item -LiteralPath "$root/build/WinClip-x64-Candidate-Setup.exe" -Destination "$dir/$installer"
     Copy-Item -LiteralPath "$root/SECURITY.md" -Destination $dir
     foreach ($name in $notices) { Copy-Item -LiteralPath "$payload/$name" -Destination $dir }
     foreach ($name in $sources) {
@@ -44,7 +44,7 @@ if ($Stage) {
 } else {
     $repo = 'hyphy-void/WinClip'
     $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/v$Version"
-    if ($release.draft -or $release.prerelease -or $release.tag_name -cne "v$Version" -or
+    if ($release.draft -or $release.prerelease -or $release.name -cne "WinClip v$Version" -or $release.tag_name -cne "v$Version" -or
         $release.assets.Count -ne $assets.Count) { throw 'Unexpected public release or asset count' }
     $base = "https://github.com/$repo/releases/download/v$Version"
     $dir = (New-Item -ItemType Directory -Path "$root/build/public-$Version" -Force).FullName
@@ -65,8 +65,8 @@ foreach ($name in $files) {
 }
 
 $info = (Get-Item -LiteralPath "$dir/$installer").VersionInfo
-if ($info.FileDescription -cne 'WinClip 用户态版本安装程序' -or $info.ProductVersion -cne $Version -or
-    $info.FileVersion -cne $Version) { throw 'Unexpected user-mode installer version or product' }
+if ($info.FileDescription -cne 'WinClip 安装程序' -or $info.ProductVersion -cne $Version -or
+    $info.FileVersion -cne $Version) { throw 'Unexpected WinClip installer version or product' }
 $packed = & 7z.exe e -so "$dir/$installer" 'usb/_internal/usb-ids.json' | ConvertFrom-Json
 if ($packed.bluetooth -cne $ids.bluetooth -or $packed.audio -cne $ids.audio) { throw 'Wrong release USB IDs' }
-Write-Host "Verified WinClip user-mode v$Version and all $($assets.Count) assets."
+Write-Host "Verified WinClip v$Version and all $($assets.Count) assets."

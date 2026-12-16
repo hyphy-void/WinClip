@@ -34,7 +34,7 @@ try {
     $env:WINCLIP_AUDIO_USB_ID=$null
     if ($ForDistribution) {
         $env:WINCLIP_AUDIO_USB_ID=$usbIds.audio
-        Write-Host "WinClip user-mode candidate: Bluetooth $($usbIds.bluetooth), audio $($usbIds.audio)"
+        Write-Host "WinClip candidate: Bluetooth $($usbIds.bluetooth), audio $($usbIds.audio)"
     } elseif ($SharedUsb) {
         Write-Warning 'Local use only. The two USB test IDs are not unique. Do not redistribute.'
     }
@@ -103,10 +103,10 @@ try {
             $audit = "$root\build\shared-audit\$(Split-Path -Leaf $out)"
             New-Item -ItemType Directory -Force -Path $audit | Out-Null
             $defines+="/DAUDIT_UNINSTALLER=$audit\Uninstall.exe"
-            $installer="$root\build\WinClip-UserMode-Setup.exe"
+            $installer="$root\build\WinClip-x64-Setup.exe"
             if ($ForDistribution) {
                 $defines+="/DSHARED_CANDIDATE=$out"
-                $installer="$root\build\WinClip-UserMode-Candidate-Setup.exe"
+                $installer="$root\build\WinClip-x64-Candidate-Setup.exe"
             }
         }
         makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" @defines "$root\native\usb\setup.nsi"

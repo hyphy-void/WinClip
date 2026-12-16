@@ -207,7 +207,7 @@ fn confirm_usb() -> bool {
         .encode_utf16()
         .chain([0])
         .collect();
-    let title = w!("WinClip · 用户态镜像");
+    let title = w!("WinClip 镜像版");
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -541,7 +541,7 @@ impl Dashboard {
             if SHARED_USB {
                 "L2HC"
             } else if USER_MODE {
-                "L2HC · 用户态镜像"
+                "L2HC · 镜像播放"
             } else {
                 "L2HC 协议补丁"
             },

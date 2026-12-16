@@ -1,4 +1,4 @@
-# 原生 AVDTP 用户态协议
+# 旧双驱动版的 AVDTP 协议测试
 
 在项目根目录运行以下命令，使用本项目构建的真实编码 DLL 做离线测试。测试耗时约 28 秒，不安装驱动，也不使用实际蓝牙连接。
 
@@ -10,6 +10,6 @@
 
 调用方按顺序注册 Hiecho SDP 信息、打开原生 Radio，执行 `await native.protocol.run(radio, args, pcm)`，最后释放 Radio 和 SDP 记录。`args` 使用 `native.protocol.options` 生成，`pcm` 为含增益处理的 10 ms 双声道 24 bit 小端 PCM 异步迭代器。96 kHz 下每块为 5760 字节。省略该参数时使用原播放器的音源。探测模式不会配置或启动媒体通道，若没有可用 L2HC 端点，返回结果中的 `seid` 为空。
 
-同一信令通道的命令会等待最多 5 秒的响应。媒体通道以单写入加有界队列保持 SDU 顺序。`peak_pending` 统计尚未由驱动完成的用户态媒体包，含在途写入。它与 WinUSB 模式下控制器报告的 ACL 计数处于不同层级，真实硬件上仍需确认阈值。APO、HFP 通话切换和音量控制不在此模块范围内。
+同一信令通道的命令会等待最多 5 秒的响应。媒体通道以单写入加有界队列保持 SDU 顺序。`peak_pending` 记录待发送媒体包的峰值，包含队列中等待的包和正在写入的包。它与 WinUSB 模式下控制器报告的 ACL 计数处于不同层级，真实硬件上仍需确认阈值。APO、HFP 通话切换和音量控制不在此模块范围内。
 
 信令格式参考 [Bluetooth SIG AVDTP 1.3](https://www.bluetooth.com/specifications/specs/a-v-distribution-transport-protocol-1-3/)，本模块只处理源端主动发起的单路媒体会话。

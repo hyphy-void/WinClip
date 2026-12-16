@@ -1,4 +1,6 @@
-# 按设备实例安装与回滚
+# 旧双驱动版的安装与回滚
+
+本页仅适用于 L2hcBth 和 L2hcAudio。若当前版本退出后蓝牙没有恢复，请按[恢复原厂蓝牙](../usb/README.md#恢复原厂蓝牙)操作。
 
 `l2hc-install.exe` 使用 [SetupAPI](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdibuilddriverinfolist) 和 [DiInstallDevice](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-diinstalldevice)。安装工具仅对当前选中的音频设备实例操作，不替换蓝牙适配器驱动，不按通用 A2DP 硬件标识批量更新。目标限定为当前存在、名称为 HUAWEI FreeClip 2、使用 Windows 原厂 `microsoft_bluetooth_a2dp_src.inf` 的 BthA2dp 实例。
 

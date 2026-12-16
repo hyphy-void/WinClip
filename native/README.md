@@ -1,8 +1,10 @@
-# Windows 原生 L2HC 开发分支
+# WinClip 开发文档
 
-[用户态路线调查](user-mode-research.md)记录了 Nekodrop 架构对比、Winsock 实机探测和替代方案。
+默认构建支持在同一块蓝牙适配器上使用 FreeClip 和其他蓝牙设备。请从[构建与安装](usb/README.md#从源码构建)开始。蓝牙共享原理见[同一块蓝牙芯片如何共享](usb/README.md#同一块蓝牙芯片如何共享)。
 
-Windows 11 x64 开发版使用项目自带的 L2hcAudio 虚拟扬声器和 L2hcBth 蓝牙驱动。两者均为未签名开发包，安装和重启前请先阅读[一次性启动与回滚说明](install/README.md)。原生版和 WinUSB 版的设备所有权互斥，禁止同时启动。
+## 旧双驱动版
+
+以下记录和命令仅适用于旧版。它使用 L2hcAudio 虚拟扬声器和 L2hcBth 蓝牙驱动。两者均为未签名开发包，安装和重启前请先阅读[一次性启动与回滚说明](install/README.md)。请勿同时启动其他版本的 WinClip。
 
 ## 真机记录
 
@@ -44,19 +46,19 @@ Windows 11 x64 开发版使用项目自带的 L2hcAudio 虚拟扬声器和 L2hcB
 .\build\native\install\l2hc-install.exe check
 ```
 
-`check` 核对两套驱动的文件与本次构建是否一致。需要托盘和安装包时，按[桌面版说明](desktop/README.md)运行 `.\native\desktop\build.ps1`。构建过程不创建或导入证书。
+`check` 核对两套驱动的文件与本次构建是否一致。需要旧版托盘和安装包时，按[Python 桌面版说明](desktop/README.md)运行 `.\native\desktop\build.ps1`。构建过程不创建或导入证书。
 
 ## 软件分层
 
 | 层 | 实现和验证范围 |
 | --- | --- |
 | 蓝牙子设备 | `bth/profile.c` 为 BTHENUM 的音频接收端子设备提供 KMDF 1.33 功能驱动。通过 [BthPort 的 L2CAP 接口](https://learn.microsoft.com/windows-hardware/drivers/bluetooth/) 访问已配对的目标，保留蓝牙适配器的驱动。没有直接访问 USB、下载固件或读取系统配对密钥。 |
-| 传输 | `bth/requests.h` 将缓冲 IOCTL 映射到 [BRB Ping](https://learn.microsoft.com/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_l2ca_ping)、AVDTP PSM 25 开通、收发与关闭。独占一个用户态客户端，槽位 0、1 分别承载信令与媒体。并发收发使用重叠 I/O。 |
+| 传输 | `bth/requests.h` 将缓冲 IOCTL 映射到 [BRB Ping](https://learn.microsoft.com/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_l2ca_ping)、AVDTP PSM 25 开通、收发与关闭。一次只允许一个客户端连接，槽位 0、1 分别承载信令与媒体。并发收发使用重叠 I/O。 |
 | [Hiecho](hiecho/README.md) | 临时注册 FE35，发送 44 字节上限以内的命令。最终成功条件是可用的 L2HC SEID。Windows 上的 SDP 及 WinUSB 对照结果分开记录。 |
 | [协议](protocol/README.md) | 复用纯 C DLL 和自适应控制。当前用应用层未完成写入数观察压力，不能把它等同于控制器 ACL 队列。 |
 | [音频端点](audio/README.md) | 默认使用 SysVAD WaveRT 立体声输出，Windows 共享混音后回环至 96 kHz PCM24。需分发 SysVAD 许可证。没有音频文件落盘。 |
 | [安装与回滚](install/README.md) | 仅绑定用户明确指定的 FreeClip 2 Audio Sink 实例。避免按共享的 110B ID 全局更新。安装验收需要在专用测试机上进行。 |
-| 用户态后台 | `session.py` 和 `agent.pyw` 在登录用户会话中运行，失败后以 1 至 5 秒退避重试。蓝牙握手耗时另计。 |
+| 后台进程 | `session.py` 和 `agent.pyw` 在登录用户会话中运行，失败后以 1 至 5 秒退避重试。蓝牙握手耗时另计。 |
 
 ## 在一次性测试启动环境中验证
 

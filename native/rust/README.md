@@ -1,8 +1,6 @@
-# WinClip · Rust 原生桌面版
+# WinClip · Rust 桌面程序
 
-默认构建为[用户态版本](../usb/README.md)。在仓库根目录运行 `setup.cmd` 后执行 `native/rust/build.ps1`。下文仅记录旧双驱动版本，构建时需指定 `-LegacyDrivers`。
-
-Windows 上的 L2HC 协议补丁，由第三方独立开发。
+当前版本的[构建与安装指南](../usb/README.md#从源码构建)介绍了默认构建步骤。下文的驱动、安装和回退说明仅适用于使用 `-LegacyDrivers` 构建的旧双驱动版。
 
 Windows 11 x64，目标设备为 FreeClip 2。使用已有的 L2hcBth、L2hcAudio 开发驱动和 C++ 安装助手。Rust 程序静态链接 C 编码器，Rust 负责界面布局、交互、采集、编码调用和蓝牙会话，通过 qt.cpp 调用 Qt 6.10.2 Widgets 并绘制耳机与曲线。运行需要随包的 Qt 库和 MSVC 运行库。Python 仅供旧版、驱动构建流程及对照测试使用。
 
@@ -60,7 +58,7 @@ Windows 任务 `L2HC-AudioRepair-v1` 只按需调用系统 PnPUtil 重启 L2HC �
 
 ## 复现构建
 
-首次打包需要 Python 3、curl 和联网下载 Qt Base 对应源码，以生成第三方声明。此后可使用离线构建。完整步骤见[构建与发布](../../RELEASING.md)。
+首次打包需要 Python 3、curl 和联网下载 Qt Base 对应源码，以生成第三方声明。此后可使用离线构建。完整步骤见[旧双驱动版本的兼容性检查](../../RELEASING.md#旧双驱动版本的兼容性检查)。
 
 从仓库根目录运行。需要 PowerShell 7.4+、Rust stable x64 MSVC、VS C++ 工具、Windows SDK 10.0.26100.0。首次构建通过 Scoop 的 aqtinstall 准备 Qt 6.10.2 MSVC 组件，下载到 build/qt。完整打包还需 NSIS 和已通过校验的驱动及安装助手。首次准备驱动见 [native](../README.md)。
 

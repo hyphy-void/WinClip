@@ -12,7 +12,7 @@ $Payload = (Resolve-Path -LiteralPath $Payload).Path
 $session = "$root/build/usb-session/Release"
 $version = & "$root/native/version.ps1"
 $setup = Split-Path -Leaf $Installer
-if ($setup -cnotin 'WinClip-UserMode-Setup.exe','WinClip-UserMode-Candidate-Setup.exe') {
+if ($setup -cnotin 'WinClip-x64-Setup.exe','WinClip-x64-Candidate-Setup.exe') {
     throw "Unexpected shared installer: $setup"
 }
 $owned = [ordered]@{

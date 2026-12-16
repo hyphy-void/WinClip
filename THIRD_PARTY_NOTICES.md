@@ -12,15 +12,15 @@
 | Rust crate | [Cargo.lock](native/rust/Cargo.lock) 锁定 anyhow、windows、windows-sys、cc 及传递依赖。对双许可选择 MIT，unicode-ident 同时适用 Unicode-3.0。安装目录 Rust-LICENSES.txt 由锁定的 crate 原文生成，含版本和构建依赖。 |
 | 构建与平台 | NSIS [许可](https://nsis.sourceforge.io/License) 用于生成安装器。Visual Studio、Windows SDK / WDK、Rust 工具链、CMake 和 aqtinstall 用于构建。Windows 系统库和 [Visual C++ x64 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) 由系统或用户提供。 |
 
-## 用户态版本
+## 当前版本
 
-[用户态构建](native/usb/README.md) 使用 Rust 和 Qt，省略 SysVAD 及两个自研内核驱动。它包含 BlueCaster 助手（附 LICENSE-BlueCaster.txt）、由 PyInstaller 冻结的 Python 蓝牙桥、Bumble、libusb1、libusb、pywin32 及其传递依赖，使用 Windows 自带的 WinUSB。固件从本机驱动读取。公开分发前须核对冻结环境、第三方依赖许可、声明与对应源码。用户态版本的发布附件包含 Qt Base、libusb 和 libusb1 对应源码。
+[WinClip](native/usb/README.md) 使用 Rust 和 Qt，省略 SysVAD 及两个自研内核驱动。它包含 BlueCaster 助手（附 LICENSE-BlueCaster.txt）、由 PyInstaller 冻结的 Python 蓝牙桥、Bumble、libusb1、libusb、pywin32 及其传递依赖，使用 Windows 自带的 WinUSB。固件从本机驱动读取。公开分发前须核对冻结环境、第三方依赖许可、声明与对应源码。发布附件包含 Qt Base、libusb 和 libusb1 对应源码。
 
 安装目录中的 `usb-notices` 收录冻结包的 Python 许可文本、BlueCaster 独立助手的 Rust 依赖许可、原生文件 SHA-256、运行库来源和 `Review.md`。核对时以当次构建为准。所有上游 EXE、DLL 和 PYD 均排除在 WinClip 独立签名范围之外，详见 [Code signing policy](CODE_SIGNING.md)。
 
-用户态版本使用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。客户端和虚拟总线驱动不随 WinClip 打包。缺少时，安装器会从上游下载并验证原版安装程序，USBip 可以独立卸载。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
+WinClip 使用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。客户端和虚拟总线驱动不随 WinClip 打包。缺少时，安装器会从上游下载并验证原版安装程序，USBip 可以独立卸载。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
 
-### 用户态版本许可核对
+### 许可核对
 
 2026-12-16 检查了 0.1.1 私测构建的 PyInstaller 清单、wheel 许可、BlueCaster 目标依赖图和原生库来源。下面的记录供复核，不能用来证明另一份候选包已满足全部分发条件。
 

@@ -2,9 +2,9 @@
 
 桌面版的版本来源是 [native/rust/Cargo.toml](native/rust/Cargo.toml) 中的 package.version。修改后在 native/rust 下执行 `cargo metadata --offline --format-version 1` 同步 Cargo.lock 的本地包版本。版本格式为三个不带前导零的十进制数，每段 0 至 65535。驱动 INF 的 DriverVer 用于 Windows 设备匹配和排序，独立维护，应用更新不改动它。
 
-默认构建为[用户态版本](native/usb/README.md)。首次构建请从下方的[用户态版本构建与检查](#用户态版本构建与检查)开始。
+首次构建请先阅读[环境要求与本地构建步骤](native/usb/README.md#从源码构建)。
 
-## 用户态版本构建与检查
+## 构建与检查
 
 推送到 `main` 后，Windows 工作流通过检查才会刷新 [shared-rolling 预发布](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)，说明来自 [docs/shared-rolling.md](docs/shared-rolling.md)。工作流检查当前主分支，跳过过期提交。只更新无附件的源码预发布，不改变 Latest。GitHub 自动生成源码压缩包。禁止上传使用测试编号的二进制文件。
 
@@ -31,22 +31,22 @@ $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
 
 新装测试需覆盖已有兼容 USBip、未安装 USBip、现有安装不完整和下载失败。首次安装 USBip 完成后应返回 3010，提示手动重启。可运行 `build/usb-session/Release/winclip-prerequisite.exe check` 检查现有依赖，0 表示可复用，10 表示未安装。用 `verify <官方安装文件路径>` 单独校验安装程序，不执行安装。
 
-## 用户态版本的独立验收
+## 候选包验收
 
-用户态版本沿用桌面程序版本号。本地默认构建和公开附件的安装包文件名相同，默认构建使用私测编号，禁止上传。
+本地默认构建和公开发布的安装包都叫 `WinClip-x64-Setup.exe`。本地默认构建使用私测编号，禁止上传。旧版自动更新器只识别 `WinClip-Setup.exe`，请保留新文件名中的 `x64`，避免旧版误装。
 
-1. 按[用户态版本文档](native/usb/README.md)准备依赖，在本机执行 `& tests/usb-ids.ps1` 和 `& native/rust/build.ps1`。构建会执行 Rust、Python、USB 助手测试，并生成 `usb-notices/Review.md`。核实其中的版本、原生依赖、许可和对应源码交付，检查安装器及可执行文件签名。
-2. 按[设备编号说明](docs/usb-id-request/README.md)核实两个标识的分配依据，用 `-ForDistribution` 和已分配的两组编号重建。检查独立生成的 `WinClip-UserMode-Candidate-Setup.exe` 和候选目录，确认包内没有自研驱动、固件、USBip 客户端、配对信息或日志。验证独立安装的 USBip 版本、签名与卸载入口。
+1. 按[构建指南](native/usb/README.md#从源码构建)准备依赖，在本机执行 `& tests/usb-ids.ps1` 和 `& native/rust/build.ps1`。构建会执行 Rust、Python、USB 助手测试，并生成 `usb-notices/Review.md`。核实其中的版本、原生依赖、许可和对应源码交付，检查安装器及可执行文件签名。
+2. 按[设备编号说明](docs/usb-id-request/README.md)核实两个标识的分配依据，用 `-ForDistribution` 和已分配的两组编号重建。检查独立生成的 `WinClip-x64-Candidate-Setup.exe` 和候选目录，确认包内没有自研驱动、固件、USBip 客户端、配对信息或日志。验证独立安装的 USBip 版本、签名与卸载入口。
 3. 在目标 Windows 环境安装候选包，用 `tests/shared-usb.ps1 -Player "$env:ProgramFiles\WinClipUSB\WinClip.exe" -Seconds 300 -Cycles 3 -CheckCalls` 复测。另测双路有声输出、持续播放、耳机重连、通话与返回、故障恢复、睡眠唤醒和卸载。麦克风实测须事先征得使用者同意。记录设备、驱动版本、时长、丢帧、剩余队列、异常及复现步骤。验证普通用户启动不弹 UAC，卸载后保留原配对和独立的 USBip 安装。
 4. 按[常驻共享复测](native/usb/README.md#常驻共享复测)验证停止和启动 L2HC 时两台虚拟设备持续在线，默认设置下其他耳机播放和默认输出保持稳定。测试时使用安装目录中的播放器和候选包的设备编号。结束共享或退出托盘后检查两台虚拟设备都已移除，原厂蓝牙已恢复。
 
-安装后运行 `& tests/shared-install.ps1 -Payload $candidateDirectory`，传入本次生成的候选目录。它只读核对文件哈希、任务和卸载入口。再核对 `build/usb-sources/` 下与本次候选目录同名的源码目录及其摘要。用户态版本安装包和对应源码需要一起交付。
+安装后运行 `& tests/shared-install.ps1 -Payload $candidateDirectory`，传入本次生成的候选目录。它只读核对文件哈希、任务和卸载入口。再核对 `build/usb-sources/` 下与本次候选目录同名的源码目录及其摘要。安装包和对应源码需要一起交付。
 
-## 用户态版本的标签发布
+## 标签发布
 
 1. 确认两个 USB 编号获批并完成上述验收后，在 GitHub 仓库的 Settings → Secrets and variables → Actions → Variables 中设置 `WINCLIP_BLUETOOTH_USB_ID` 和 `WINCLIP_AUDIO_USB_ID`。分别填入虚拟蓝牙控制器和音频输出的 `VID:PID`。工作流会拒绝缺失、格式错误、重复、保留或私测编号。脚本无法验证归属，请勿填写尚未获批的申请值。
 2. 更新 CHANGELOG.md 和版本，确认未包含录音、配对资料、日志或本机配置。提交到 main 后等待 Windows 检查通过。在同一提交执行 `$tag = "v$(& native/version.ps1)"`、`git tag -a $tag -m "WinClip $tag"` 和 `git push origin $tag`。不要覆盖已有标签。
-3. 推送 `v*` 标签时工作流核对版本，用 `-ForDistribution` 在干净的 Windows 运行器上构建和测试。通过安装包和设备编号检查后，将同一份候选文件以 `WinClip-UserMode-Setup.exe` 的名称放入 `build/release-assets/`，附上许可、政策、Qt Base、libusb、libusb1 源码和 SHA-256 清单。标签任务跳过旧双驱动版，任何检查失败都不会切换到旧包。
+3. 推送 `v*` 标签时工作流核对版本，用 `-ForDistribution` 在干净的 Windows 运行器上构建和测试。通过安装包和设备编号检查后，将同一份候选文件以 `WinClip-x64-Setup.exe` 的名称放入 `build/release-assets/`，附上许可、政策、Qt Base、libusb、libusb1 源码和 SHA-256 清单。标签任务跳过旧双驱动版，任何检查失败都不会切换到旧包。
 4. 独立的发布作业验证清单摘要和各文件哈希，只上传清单和清单列出的附件，创建草稿后公开为 Latest。上传中断时请先核对未发布的草稿再重试。
 5. 发布后 `verify-release` 在另一台 Windows 主机检查 Latest，下载所有附件并核对 GitHub 摘要、SHA-256 清单、安装程序版本和包内 USB 编号。此步骤不执行安装或覆盖升级，失败不会自动撤销公开发布。可用以下命令复查已发布的版本。
 
@@ -54,6 +54,10 @@ $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
 & tests/release.ps1 -Version (& native/version.ps1) `
     -BluetoothUsbId $assignedBluetoothId -AudioUsbId $assignedAudioId
 ```
+
+## 旧镜像版
+
+仅复现旧版行为时运行 `& native/rust/build.ps1 -LegacyMirror`。便携目录为 `build\user-mode`，安装包为 `build\WinClip-Mirror-Setup.exe`。此版本独占蓝牙适配器，详见[旧镜像版使用条件](native/usb/README.md#旧镜像版使用条件)。
 
 ## 旧双驱动版本的兼容性检查
 
