@@ -56,9 +56,10 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           & tests/usb-ids.ps1
-          python -m pip install bumble==0.0.236 libusb1==3.4.0
+          python -m pip install bumble==0.0.236 libusb1==3.4.0 pywin32==312 numpy==2.5.5
           python -m unittest discover -s tests -p 'test_usb*.py'
           python tests/test_shared_radio.py
+          python tests/test_shared_resident.py
           $qt = "$PWD\build\qt\6.10.2\msvc2022_64"
           $env:Path = "$qt\bin;$env:Path"
           $env:QT_PLUGIN_PATH = "$qt\plugins"

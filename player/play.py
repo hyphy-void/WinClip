@@ -230,8 +230,7 @@ class AdaptiveBitrate:
         return self.rate
 
 
-@asynccontextmanager
-async def media_stream(proto, ep, info, rate):
+def media_source(proto, info, rate):
     rate_mask = 4 if rate == 48000 else 16
     if len(info) < 10 or info[6] != 2 or not info[7] & rate_mask or not info[8] & 1:
         raise RuntimeError("Requested format not offered")
@@ -239,22 +238,64 @@ async def media_stream(proto, ep, info, rate):
     caps = avdtp.MediaCodecCapabilities(
         avdtp.MediaType.AUDIO, a2dp.CodecType.NON_A2DP, chosen
     )
-    source = proto.add_source(caps, None)
-    async with asyncio.timeout(20):
-        stream = await proto.create_stream(source, ep)
-        print("SET_CONFIGURATION accepted", chosen.hex())
-        await stream.open()
-        channel = stream.rtp_channel
-        print("OPEN accepted MTU", channel.peer_mtu)
-        if channel.peer_mtu < 14:
-            raise RuntimeError("Insufficient MTU")
-        await stream.start()
-        print("START accepted")
+    return proto.add_source(caps, None), chosen
+
+
+class MediaSession:
+    """A suspended AVDTP stream stays OPEN on the original signaling link."""
+
+    def __init__(self, proto, ep, info):
+        self.proto = proto
+        self.ep = ep
+        self.info = info
+        self.sources = {}
+        self.stream = None
+        self.rate = None
+
+    async def start(self, rate):
+        async with asyncio.timeout(20):
+            if self.stream and self.rate != rate:
+                await self.close()
+            if not self.stream:
+                # Bumble retains each source and indexes its stream by local
+                # SEID. Reuse the IDLE stream after CLOSE instead of allocating
+                # another SEID on every change of sample rate.
+                if rate not in self.sources:
+                    self.sources[rate] = media_source(self.proto, self.info, rate)
+                source, chosen = self.sources[rate]
+                self.stream = await self.proto.create_stream(source, self.ep)
+                print("SET_CONFIGURATION accepted", chosen.hex())
+                await self.stream.open()
+                self.rate = rate
+                channel = self.stream.rtp_channel
+                print("OPEN accepted MTU", channel.peer_mtu)
+                if channel.peer_mtu < 14:
+                    raise RuntimeError("Insufficient MTU")
+            await self.stream.start()
+            print("START accepted")
+            return self.stream
+
+    async def suspend(self):
+        async with asyncio.timeout(5):
+            await self.stream.stop()
+            print("SUSPEND accepted")
+
+    async def close(self):
+        if self.stream:
+            async with asyncio.timeout(5):
+                await self.stream.close()
+                self.stream = None
+                print("CLOSE accepted")
+
+
+@asynccontextmanager
+async def media_stream(proto, ep, info, rate):
+    media = MediaSession(proto, ep, info)
+    stream = await media.start(rate)
     yield stream
     async with asyncio.timeout(5):
-        await stream.stop()
-        await stream.close()
-        print("SUSPEND/CLOSE accepted")
+        await media.suspend()
+        await media.close()
 
 
 async def stream_audio(conn, proto, ep, info, args):
@@ -411,8 +452,22 @@ async def stream_audio(conn, proto, ep, info, args):
         )
 
 
+async def connect_headset(dev, address):
+    # Bumble's timeout starts a page cancellation, which in turn waits for
+    # a controller event. Keep that second wait bounded on desktop shutdown.
+    async with asyncio.timeout(16):
+        return await dev.connect(
+            address, transport=core.PhysicalTransport.BR_EDR, timeout=12
+        )
+
+
+async def disconnect_headset(conn):
+    if conn and conn.device.connections.get(conn.handle) is conn:
+        await asyncio.wait_for(conn.disconnect(), 4)
+
+
 @asynccontextmanager
-async def connection(address, sync=False, *, shared=False):
+async def connection(address, sync=False, *, shared=False, resident=False):
     config = device.DeviceConfiguration(
         name="L2HC Windows",
         class_of_device=0x20010C,
@@ -430,9 +485,7 @@ async def connection(address, sync=False, *, shared=False):
         dev.keystore = Bonds(str(dev.public_address))
         print("Controller ready")
         try:
-            conn = await dev.connect(
-                address, transport=core.PhysicalTransport.BR_EDR, timeout=12
-            )
+            conn = await connect_headset(dev, address)
             print("ACL connected")
             try:
                 result = await asyncio.wait_for(negotiate(conn), 25)
@@ -451,15 +504,24 @@ async def connection(address, sync=False, *, shared=False):
                 if shared:
                     from shared_radio import share
 
-                    async with share(usb, conn):
-                        yield conn, *result
+                    async with share(usb, conn) as (radio, _):
+                        if resident:
+                            try:
+                                yield radio, conn, *result
+                            finally:
+                                # The resident engine can replace its private
+                                # link without replacing the shared adapter.
+                                conn = dev.connections.get(radio.handle)
+                        else:
+                            yield conn, *result
                 else:
                     yield conn, *result
             finally:
-                if conn.handle in dev.connections:
-                    await asyncio.wait_for(conn.disconnect(), 4)
+                await disconnect_headset(conn)
         finally:
-            await dev.power_off()
+            # Bumble flush waits on the command semaphore, even if a vanished
+            # controller can no longer complete the pending HCI command.
+            await asyncio.wait_for(dev.power_off(), 5)
 
 
 async def run(args):

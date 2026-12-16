@@ -19,6 +19,7 @@ try {
     & $py tests/test_player.py
     & $py -m unittest discover -s tests -p 'test_usb*.py'
     & $py tests/test_shared_radio.py
+    & $py tests/test_shared_resident.py
     $prefix = & $py -c 'import sys; print(sys.base_prefix)'
     $env:Path="$prefix\Library\bin;$prefix;$prefix\DLLs;$env:windir\System32;$env:windir;$root\build\venv\Scripts"
     $freeze = "$root\build\usb-freeze"

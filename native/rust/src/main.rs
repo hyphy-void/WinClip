@@ -68,6 +68,7 @@ enum Calls {
 }
 struct Connection {
     calls: Calls,
+    resident: bool,
     restore_requested: bool,
     requested: bool,
     // Only an explicit user action may initiate a link to an offline peer.
@@ -82,6 +83,7 @@ impl Connection {
     const fn new() -> Self {
         Self {
             calls: Calls::Off,
+            resident: false,
             restore_requested: false,
             requested: false,
             dialing: false,
@@ -111,9 +113,10 @@ impl Connection {
         self.idle = Idle::Waiting;
     }
     fn hand_off(&mut self) {
-        if SHARED_USB && self.requested && self.busy {
+        if SHARED_USB && !self.restore_requested && (self.resident || self.requested && self.busy) {
             self.request(false);
             self.calls = Calls::Switching;
+            self.busy = true;
         }
     }
     fn request_restore(&mut self) {
@@ -208,10 +211,16 @@ impl Drop for AudioTask {
 }
 
 fn session(attempt: Attempt, limit: u64) -> Result<()> {
+    session_on(attempt, limit, None)
+}
+fn session_on(attempt: Attempt, limit: u64, engine: Option<&mut usb::Engine>) -> Result<()> {
     let mode = attempt.mode;
     let started = Instant::now();
     let hz = if mode == 48 { 48000 } else { 96000 };
     let mut enc = codec::Encoder::new(hz)?;
+    // A suspended AVDTP stream keeps the same SSRC. Continue its RTP
+    // sequence and sample clock across resume, without sending idle audio.
+    let (mut seq, mut ts) = engine.as_deref().map_or((0, 0u32), |e| e.rtp);
     write_log(&format!("MDCT={}", enc.name()));
     let mut stream = |mtu: usize, signal: Option<&signal::Signal>, send: &mut SendRtp| {
         log(&format!("START accepted · MTU {mtu}"));
@@ -235,8 +244,7 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
         let mut encode_us = Vec::with_capacity(limit as usize);
         let mut writer_peak = 0;
         let mut low_frames = 0;
-        let (mut seq, mut ts, mut frames, mut high, mut nonzero, mut peak, mut late) =
-            (0, 0u32, 0u64, 0, 0, 0, 0);
+        let (mut frames, mut high, mut nonzero, mut peak, mut late) = (0u64, 0, 0, 0, 0);
         let result = thread::scope(|scope| -> Result<()> {
             let (tx, rx) = sync_channel::<Vec<u8>>(100);
             let reader = signal.map(|signal| {
@@ -383,11 +391,14 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
         drop(cap);
         result
     };
-    if USER_MODE {
-        return usb::with_link(hz, attempt, |mtu, link| {
+    if let Some(engine) = engine {
+        let result = engine.play(hz, attempt, |mtu, link| {
             stream(mtu, None, &mut |packet| link.send(&packet))
         });
+        engine.rtp = (seq, ts);
+        return result;
     }
+    ensure!(!USER_MODE, "missing USB bridge");
     let r = radio::Radio::new()?;
     if limit == 0 {
         tray::refresh();
@@ -403,11 +414,14 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
     })
 }
 fn watch(limit: u64) -> Result<()> {
+    watch_cycles(limit, 1, 0, false)
+}
+fn watch_cycles(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> {
     let _com = audio::Com::new()?;
     let _lock = tray::mutex(r"Local\L2HC.Native.Session")?
         .ok_or_else(|| anyhow::anyhow!("session busy"))?;
     if USER_MODE {
-        return usb::watch(limit);
+        return usb::watch(limit, cycles, idle, alternate);
     }
     let mut repair = audio::repair::AutoRepair::default();
     supervise(
@@ -889,6 +903,11 @@ fn run() -> Result<()> {
                 audio::volume()?
             ));
             Ok(())
+        }
+        Some("--test-resident") if SHARED_USB => {
+            let (frames, cycles, idle, alternate) = usb::test_plan(&args[1..])?;
+            connection().request(true);
+            watch_cycles(frames, cycles, idle, alternate)
         }
         Some("--test-stream") => {
             let frames = test_frames(args.get(1).map(String::as_str))?;

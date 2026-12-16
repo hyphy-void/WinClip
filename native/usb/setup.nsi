@@ -42,7 +42,7 @@ AllowSkipFiles off
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "${PRODUCT}已安装"
 !ifdef SHARED_USB
-!define MUI_FINISHPAGE_TEXT "请从开始菜单打开「${PRODUCT}」，点击「连接耳机」。确认 Windows 声音输出为「WinClip L2HC」后再播放。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。请先暂停播放，再点击「停止 L2HC」或从托盘退出服务，以免切回扬声器。"
+!define MUI_FINISHPAGE_TEXT "打开「${PRODUCT}」，点击「连接耳机」。在 Windows 音量合成器中为应用选择「WinClip L2HC」。$\r$\n$\r$\n请先暂停播放再停止 L2HC。蓝牙共享会在托盘继续运行。首次接管、结束共享或退出服务时其他蓝牙设备会短暂断开。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本版本的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
 !else
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「WinClip 用户态版」，点击「连接耳机」开始镜像。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。要恢复 Windows 蓝牙，请点击「停止镜像」或从托盘退出服务。"

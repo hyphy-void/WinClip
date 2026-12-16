@@ -78,6 +78,7 @@ class SharedRadio:
         self.ready = asyncio.Event()
         self.traffic = asyncio.Event()
         self.windows_links = set()
+        self.windows_disconnects = 0
         self.windows_packets = 0
         self.events = 0
 
@@ -195,9 +196,14 @@ class SharedRadio:
             LOG.debug(
                 "Connection complete, reserved=%s status=%02x", private, packet[3]
             )
-            if not private and not packet[3] and code == 3 and packet[12] == 1:
-                self.windows_links.add(word(packet, 4))
-                LOG.info("Windows BR/EDR connection established")
+            if not packet[3] and code == 3 and packet[12] == 1:
+                if private:
+                    # A reconnect may allocate a different handle. Route even
+                    # the first ACL packet on the new link to Bumble.
+                    self.handle = word(packet, 4)
+                else:
+                    self.windows_links.add(word(packet, 4))
+                    LOG.info("Windows BR/EDR connection established")
             elif not private and (code == 0x2C or packet[12] != 1):
                 print(f"Windows voice connection status {packet[3]:02x}")
         elif code == 0x3E and packet[3] in (1, 10, 0x29) and not packet[4]:
@@ -205,9 +211,13 @@ class SharedRadio:
         elif code in HANDLE_AT_4:
             handle = word(packet, 4)
             private = handle == self.handle
-            if code == 5:
+            if code == 5 and not packet[3]:
                 LOG.debug("Link lost private=%s reason=%02x", private, packet[6])
-                self.windows_links.discard(handle)
+                if private:
+                    self.handle = None
+                elif handle in self.windows_links:
+                    self.windows_disconnects += 1
+                    self.windows_links.remove(handle)
         elif code in HANDLE_AT_3:
             private = word(packet, 3) == self.handle
         elif code in ADDRESS_AT_3:

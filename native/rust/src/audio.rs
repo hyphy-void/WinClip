@@ -404,6 +404,12 @@ pub struct Capture {
     tail: [f32; 256],
     pub drops: u64,
 }
+
+// Applies on the next start, never while an application is playing.
+pub fn auto_route() -> bool {
+    std::fs::read_to_string(crate::home().join("usb-auto-route")).is_ok_and(|v| v.trim() == "1")
+}
+
 impl Capture {
     pub fn shared() -> Result<Self> {
         ensure!(crate::SHARED_USB, "USB audio endpoint not enabled");
@@ -459,7 +465,7 @@ impl Capture {
             let reader = client.GetService()?;
             client.Start()?;
             let r = if crate::USER_MODE {
-                let route = if shared {
+                let route = if shared && auto_route() {
                     Some(Route::prepare(en, &d)?.take_defaults()?)
                 } else {
                     None

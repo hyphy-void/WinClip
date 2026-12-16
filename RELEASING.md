@@ -24,7 +24,8 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 
 1. 按[用户态版文档](native/usb/README.md)准备依赖，在本机执行 `& tests/usb-ids.ps1` 和 `& native/rust/build.ps1 -SharedUsb`。构建会执行 Rust、Python、USB 助手测试，并生成 `usb-notices/Review.md`。核实其中的版本、原生依赖、许可和对应源码交付，检查安装器及可执行文件签名。
 2. 按[设备编号说明](docs/usb-id-request/README.md)核实两个标识的分配依据，用 `-SharedUsb -ForDistribution` 和已分配的两组编号重建。检查独立生成的 `WinClip-Shared-Candidate-Setup.exe` 和候选目录，确认包内没有自研驱动、固件、USBip 客户端、配对信息或日志。验证独立安装的 USBip 版本、签名与卸载入口。
-3. 在目标 Windows 环境安装候选包，用 `tests/shared-usb.ps1 -Player "$env:ProgramFiles\WinClipUSB\WinClip.exe" -Seconds 300 -Cycles 3 -CheckCalls` 复测。另测双路有声输出、持续播放、耳机重连、通话与返回、故障恢复、睡眠唤醒和卸载。麦克风实测须事先征得使用者同意。记录设备、驱动版本、时长、丢帧、剩余队列、异常及复现步骤。验证普通用户启动不弹 UAC，停止后无虚拟设备，卸载后保留原配对和独立的 USBip 安装。
+3. 在目标 Windows 环境安装候选包，用 `tests/shared-usb.ps1 -Player "$env:ProgramFiles\WinClipUSB\WinClip.exe" -Seconds 300 -Cycles 3 -CheckCalls` 复测。另测双路有声输出、持续播放、耳机重连、通话与返回、故障恢复、睡眠唤醒和卸载。麦克风实测须事先征得使用者同意。记录设备、驱动版本、时长、丢帧、剩余队列、异常及复现步骤。验证普通用户启动不弹 UAC，卸载后保留原配对和独立的 USBip 安装。
+4. 按[常驻共享复测](native/usb/README.md#常驻共享复测)验证停止和启动 L2HC 时两台虚拟设备持续在线，默认设置下其他耳机播放和默认输出保持稳定。测试时使用安装目录中的播放器和候选包的设备编号。结束共享或退出托盘后检查两台虚拟设备都已移除，原厂蓝牙已恢复。
 
 安装后运行 `& tests/shared-install.ps1 -Payload $candidateDirectory`，传入本次生成的候选目录。它只读核对文件哈希、任务和卸载入口。再核对 `build/usb-sources/` 下与本次候选目录同名的源码目录及其摘要。共享版安装包和对应源码需要一起交付。
 
