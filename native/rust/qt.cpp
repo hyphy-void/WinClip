@@ -168,9 +168,11 @@ public:
         QColor blue(dark?"#62d6ff":"#006aff"),amber(dark?"#ffc480":"#bc5c0e");
         const double right=width()-23,bottom=height()-28;
         auto x=[&](double age){return right-age*(right-42)/120;};
-        auto y=[&](double rate){return 13+(960-rate)*(bottom-23)/(last==320?640:320);};
+        const bool show320=last==320 || std::any_of(points.cbegin(),points.cend(),
+            [](const Point& point){return point.rate==320;});
+        auto y=[&](double rate){return 13+(960-rate)*(bottom-23)/(show320?640:320);};
         for(int rate:{960,640,320}){
-            if(rate==320 && last!=320) break;
+            if(rate==320 && !show320) break;
             p.setPen(ink);p.drawText(QPointF(2,y(rate)+4),QString::number(rate));
             p.setPen(QPen(grid,1,Qt::DashLine));p.drawLine(QPointF(42,y(rate)),QPointF(right,y(rate)));
         }

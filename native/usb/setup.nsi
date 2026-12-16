@@ -5,14 +5,21 @@ RequestExecutionLevel admin
 !include "x64.nsh"
 !define DEST "$PROGRAMFILES64\WinClipUSB"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WinClipUSB"
-!define LINK "$SMPROGRAMS\WinClip 用户态版.lnk"
+!ifdef SHARED_USB
+  !define PRODUCT "WinClip 蓝牙共享实验版"
+  !define SOURCE_DIR "${ROOT}\build\shared-usb"
+!else
+  !define PRODUCT "WinClip 用户态版"
+  !define SOURCE_DIR "${ROOT}\build\user-mode"
+!endif
+!define LINK "$SMPROGRAMS\${PRODUCT}.lnk"
 !define HELPER "$INSTDIR\usb\winclip-usb.exe"
 
-Name "WinClip 用户态版"
+Name "${PRODUCT}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
-VIAddVersionKey /LANG=2052 "ProductName" "WinClip 用户态版"
-VIAddVersionKey /LANG=2052 "FileDescription" "WinClip 用户态版安装程序"
+VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT}安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) 2026 darakcheeff"
 OutFile "${OUTFILE}"
@@ -20,14 +27,23 @@ InstallDir "${DEST}"
 AllowSkipFiles off
 !define MUI_ICON "${ROOT}\native\desktop\winclip.ico"
 !define MUI_UNICON "${ROOT}\native\desktop\winclip.ico"
-!define MUI_WELCOMEPAGE_TITLE "安装 WinClip 用户态版"
+!define MUI_WELCOMEPAGE_TITLE "安装 ${PRODUCT}"
+!ifdef SHARED_USB
+!define MUI_WELCOMEPAGE_TEXT "请先单独安装 usbip-win2 v0.9.8.1，并按其提示重启。此安装包不含 USBip。请退出其他 WinClip 版本，并在 Windows 中配对一副 FreeClip 2。$\r$\n$\r$\n仅支持 MediaTek MT6639（0489:E110）。安装会为这块适配器注册按需运行的管理员任务，用于切换到微软 WinUSB 和恢复原厂驱动。$\r$\n$\r$\n蓝牙设备会在切换时断开，之后可尝试重连。请备好非蓝牙键鼠。"
+!else
 !define MUI_WELCOMEPAGE_TEXT "请先退出其他 WinClip 版本，并在 Windows 中配对一副 FreeClip 2。仅支持 MediaTek MT6639（0489:E110）。$\r$\n$\r$\n安装会为这块适配器注册按需运行的管理员任务，供 WinClip 切换到微软 WinUSB 和恢复原厂驱动。无需安装 WinClip 内核驱动。$\r$\n$\r$\n播放时独占适配器，其他蓝牙设备会断开。请准备非蓝牙键鼠。原扬声器也可能同时发声，请先调低音量。"
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TITLE "WinClip 用户态版已安装"
+!define MUI_FINISHPAGE_TITLE "${PRODUCT}已安装"
+!ifdef SHARED_USB
+!define MUI_FINISHPAGE_TEXT "请从开始菜单打开「${PRODUCT}」，点击「连接耳机」。确认 Windows 声音输出为「WinClip L2HC」后再播放。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。请先暂停播放，再点击「停止 L2HC」或从托盘退出服务，以免切回扬声器。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止 L2HC 并退出 WinClip。卸载会移除本实验版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置、日志和单独安装的 usbip-win2。"
+!else
 !define MUI_FINISHPAGE_TEXT "请从开始菜单打开「WinClip 用户态版」，点击「连接耳机」开始镜像。$\r$\n$\r$\n关闭窗口后程序仍在托盘运行。要恢复 Windows 蓝牙，请点击「停止镜像」或从托盘退出服务。"
-!insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "请先停止镜像并退出 WinClip。卸载会移除用户态版的按需任务、程序文件和开始菜单快捷方式，保留配对、设置和日志。"
+!endif
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
@@ -35,7 +51,7 @@ AllowSkipFiles off
 ; Generate a fixed manifest at build time. Never read deletion paths from an
 ; installed text file. Deepest children precede their parent directories.
 !tempfile PAYLOAD
-!cd "${ROOT}\build\user-mode"
+!cd "${SOURCE_DIR}"
 !system `pwsh -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $root=(Get-Location).Path; Get-ChildItem -Recurse -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { $p=$_.FullName.Substring($root.Length+1); if ($p.Contains([char]36) -or $_.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw $p }; $op=if ($_.PSIsContainer) { 'RMDir' } else { 'Delete' }; '!insertmacro Entry {0} {1}{2}{1}' -f $op,[char]34,$p }" > "${PAYLOAD}"` = 0
 !cd "${ROOT}\native\usb"
 
@@ -93,10 +109,14 @@ AllowSkipFiles off
 Var Created
 Section
   !insertmacro Prepare
+  !ifdef SHARED_USB
+    IfFileExists "$PROGRAMFILES64\USBip\usbip.exe" +2
+      Abort "请先单独安装 usbip-win2 v0.9.8.1 到默认目录，按提示重启后再安装本实验版。"
+  !endif
   ClearErrors
   ReadRegStr $0 HKLM "${KEY}" "InstallLocation"
   IfErrors +2
-    Abort "请先卸载已安装的 WinClip 用户态版。"
+    Abort "请先卸载已安装的 WinClip 用户态版或蓝牙共享实验版。"
   IfFileExists "${LINK}" 0 +2
     Abort "开始菜单已存在同名快捷方式，请先检查现有安装。"
   ; Require a new directory inheriting the protected Program Files ACL.
@@ -107,12 +127,12 @@ Section
   StrCpy $Created 1
   ClearErrors
   SetOutPath "$INSTDIR"
-  File /r "${ROOT}\build\user-mode\*"
+  File /r "${SOURCE_DIR}\*"
   SetOutPath "$INSTDIR\usb"
   File "${ROOT}\build\usb-session\Release\winclip-usb.exe"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKLM "${KEY}" "DisplayName" "WinClip 用户态版"
+  WriteRegStr HKLM "${KEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKLM "${KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${KEY}" "DisplayIcon" "$INSTDIR\WinClip.exe"
   WriteRegStr HKLM "${KEY}" "InstallLocation" "$INSTDIR"

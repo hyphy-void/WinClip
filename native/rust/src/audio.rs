@@ -123,7 +123,11 @@ pub fn output_name() -> String {
     let s = OUTPUT.lock().unwrap();
     if s.is_empty() {
         if crate::USER_MODE {
-            "默认播放设备"
+            if crate::SHARED_USB {
+                "WinClip L2HC"
+            } else {
+                "默认播放设备"
+            }
         } else {
             "L2HC Audio"
         }
@@ -303,21 +307,26 @@ impl Route {
         }
     }
     fn new(en: IMMDeviceEnumerator, d: &IMMDevice) -> Result<Self> {
-        let mut route = Self::prepare(en, d)?;
+        let route = Self::prepare(en, d)?;
         if let Err(e) = route.identify(d) {
             crate::write_log(&format!("endpoint metadata: {e}"));
         }
+        route.take_defaults()
+    }
+    // USB Audio already publishes its own identity. Only change the two media
+    // roles, leaving communications and the endpoint properties untouched.
+    fn take_defaults(mut self) -> Result<Self> {
         unsafe {
             for role in [eConsole, eMultimedia] {
-                let old = id(&route.en.GetDefaultAudioEndpoint(eRender, role)?)?;
-                if old != route.target {
-                    route.old.push((role, old))
+                let old = id(&self.en.GetDefaultAudioEndpoint(eRender, role)?)?;
+                if old != self.target {
+                    self.old.push((role, old))
                 }
             }
-            for (role, _) in &route.old {
-                route.set(*role, &route.target)?
+            for (role, _) in &self.old {
+                self.set(*role, &self.target)?
             }
-            Ok(route)
+            Ok(self)
         }
     }
 }
@@ -396,17 +405,29 @@ pub struct Capture {
     pub drops: u64,
 }
 impl Capture {
+    pub fn shared() -> Result<Self> {
+        ensure!(crate::SHARED_USB, "USB audio endpoint not enabled");
+        let (en, d) = mirror::shared_source()?;
+        Self::open(en, d, true)
+    }
     pub fn new(route: bool) -> Result<Self> {
+        if crate::SHARED_USB && route {
+            return Self::shared();
+        }
+        let (en, d) = if crate::USER_MODE {
+            mirror::source()?
+        } else {
+            endpoint()?
+        };
+        Self::open(en, d, route)
+    }
+    fn open(en: IMMDeviceEnumerator, d: IMMDevice, route: bool) -> Result<Self> {
+        let shared = crate::SHARED_USB && route;
         unsafe {
-            let (en, d) = if crate::USER_MODE {
-                mirror::source()?
-            } else {
-                endpoint()?
-            };
             let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
             let vol = if crate::USER_MODE {
                 mirror::initialize(&client)?;
-                None
+                shared.then(|| d.Activate(CLSCTX_ALL, None)).transpose()?
             } else {
                 let vol = d.Activate(CLSCTX_ALL, None)?;
                 let fmt = client.GetMixFormat()?;
@@ -438,8 +459,13 @@ impl Capture {
             let reader = client.GetService()?;
             client.Start()?;
             let r = if crate::USER_MODE {
+                let route = if shared {
+                    Some(Route::prepare(en, &d)?.take_defaults()?)
+                } else {
+                    None
+                };
                 *OUTPUT.lock().unwrap() = mirror::name(&d);
-                None
+                route
             } else if route {
                 Some(Route::new(en, &d)?)
             } else {
@@ -481,16 +507,17 @@ impl Capture {
             if let Some(vol) = &self.vol {
                 let muted = vol.GetMute()?.as_bool();
                 let level = vol.GetMasterVolumeLevelScalar()?;
-                if self._route.is_some() {
+                if !crate::USER_MODE && self._route.is_some() {
                     repair::remember_volume(level, muted);
                 }
                 if muted || level <= 0. {
                     self.hold = 10
                 }
-            } else {
+            }
+            if crate::USER_MODE {
                 gain = mirror::gain();
                 if gain == 0. {
-                    self.hold = 1;
+                    self.hold = self.hold.max(1);
                 }
             }
         }
@@ -706,6 +733,27 @@ pub fn resume_stereo(peer: u64) -> Result<()> {
         ticks += 1;
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+#[ignore = "requires a second paired stereo headset"]
+fn reconnect_second_headset() -> Result<()> {
+    let _com = Com::new()?;
+    let peer = u64::from_str_radix(&std::env::var("WINCLIP_TEST_PEER")?, 16)?;
+    for tick in 0..50 {
+        if let Some((state, filter)) = stereo_endpoint(peer)? {
+            if state == DEVICE_STATE_ACTIVE {
+                println!("A2DP ready at {tick}");
+                return Ok(());
+            }
+            if state == DEVICE_STATE_UNPLUGGED && tick % 20 == 0 {
+                println!("A2DP request {:?}", request_stereo(filter, true));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    anyhow::bail!("A2DP not ready")
 }
 
 #[test]

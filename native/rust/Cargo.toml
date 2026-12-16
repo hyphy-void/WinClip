@@ -7,6 +7,7 @@ license = "MIT"
 [features]
 fft-mdct = []
 user-mode = []
+shared-usb = ["user-mode"]
 
 [build-dependencies]
 cc = "1"

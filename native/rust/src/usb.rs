@@ -20,6 +20,9 @@ fn command() -> Result<Command> {
         .create(true)
         .open(home().join("rust.log"))?;
     let mut command = Command::new(path);
+    if SHARED_USB {
+        command.arg("--shared");
+    }
     command.creation_flags(CREATE_NO_WINDOW).stderr(log);
     Ok(command)
 }

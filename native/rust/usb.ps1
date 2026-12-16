@@ -14,6 +14,8 @@ Push-Location $root
 try {
     if (!$Offline) { & $py -m pip install pyinstaller==6.22.3 }
     & $py tests/test_player.py
+    & $py -m unittest discover -s tests -p 'test_usb*.py'
+    & $py tests/test_shared_radio.py
     $prefix = & $py -c 'import sys; print(sys.base_prefix)'
     $env:Path="$prefix\Library\bin;$prefix;$prefix\DLLs;$env:windir\System32;$env:windir;$root\build\venv\Scripts"
     & $py -m PyInstaller -y --clean --console --onedir --name bridge --collect-binaries usb1 `

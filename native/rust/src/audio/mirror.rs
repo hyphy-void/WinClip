@@ -1,5 +1,4 @@
-//! Mirror only the default render endpoint at stream start. Do not change its
-//! format, volume, visibility or default roles.
+//! User-mode capture from a default speaker or the dedicated USB headphones.
 use super::*;
 use std::sync::Mutex;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -18,6 +17,122 @@ pub(super) fn source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
         let device = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
         Ok((en, device))
     }
+}
+
+const USB_NAME: &str = "WinClip L2HC";
+
+fn winclip_usb(name: &str, interface: &str, composite: &str) -> bool {
+    (name == USB_NAME || name == "WinClip L2HC (WinClip L2HC)")
+        && interface
+            .to_ascii_uppercase()
+            .starts_with(r"USB\VID_1209&PID_0002&MI_00\")
+        && composite.eq_ignore_ascii_case(r"USB\VID_1209&PID_0002\WinClipAudio01")
+}
+
+// The lab PID is shared. Verify both ancestors of the active MMDevice,
+// including the composite device's serial number, before taking any role.
+fn usb_parents(device: &IMMDevice) -> Option<(String, String)> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    let mut instance = r"SWD\MMDEVAPI\".encode_utf16().collect::<Vec<_>>();
+    instance.extend(id(device).ok()?);
+    unsafe {
+        let mut node = 0;
+        if CM_Locate_DevNodeW(&mut node, instance.as_ptr(), 0) != CR_SUCCESS {
+            return None;
+        }
+        let mut parent = || {
+            let mut buf = [0; MAX_DEVICE_ID_LEN as usize];
+            let child = node;
+            if CM_Get_Parent(&mut node, child, 0) != CR_SUCCESS
+                || CM_Get_Device_IDW(node, buf.as_mut_ptr(), MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS
+            {
+                return None;
+            }
+            String::from_utf16(&buf[..buf.iter().position(|&v| v == 0)?]).ok()
+        };
+        Some((parent()?, parent()?))
+    }
+}
+
+pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
+    use std::time::{Duration, Instant};
+    let en: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let start = Instant::now();
+    loop {
+        let endpoints = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+        let mut found = None;
+        for i in 0..unsafe { endpoints.GetCount()? } {
+            let device = unsafe { endpoints.Item(i)? };
+            let label = name(&device);
+            if label.starts_with(USB_NAME)
+                && let Some((interface, composite)) = usb_parents(&device)
+                && winclip_usb(&label, &interface, &composite)
+            {
+                ensure!(found.is_none(), "发现多个 WinClip L2HC 播放设备");
+                found = Some(device);
+            }
+        }
+        if let Some(device) = found {
+            return Ok((en, device));
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "未找到 WinClip L2HC USB 耳机"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn require_both_usb_ancestors_and_the_product_name() {
+    let interface = r"USB\VID_1209&PID_0002&MI_00\3&513996f&0&0000";
+    let composite = r"USB\VID_1209&PID_0002\WINCLIPAUDIO01";
+    assert!(winclip_usb(
+        "WinClip L2HC (WinClip L2HC)",
+        interface,
+        composite
+    ));
+    assert!(!winclip_usb(USB_NAME, interface, &format!("{composite}2")));
+    assert!(!winclip_usb(
+        USB_NAME,
+        &interface.replace("MI_00", "MI_01"),
+        composite
+    ));
+    assert!(!winclip_usb("Speakers", interface, composite));
+}
+
+#[cfg(feature = "shared-usb")]
+#[test]
+#[ignore = "requires attached WinClip USB headphones and temporarily selects them"]
+fn shared_render_loopback() -> Result<()> {
+    let _com = Com::new()?;
+    let (en, device) = shared_source()?;
+    let roles = || -> Result<_> {
+        [eConsole, eMultimedia]
+            .into_iter()
+            .map(|r| id(&unsafe { en.GetDefaultAudioEndpoint(eRender, r)? }))
+            .collect::<Result<Vec<_>>>()
+    };
+    let old = roles()?;
+    let mut cap = Capture::shared()?;
+    assert_eq!(roles()?, vec![id(&device)?; 2]);
+    let vol = cap.vol.as_ref().unwrap();
+    println!(
+        "{} level={} muted={}",
+        output_name(),
+        unsafe { vol.GetMasterVolumeLevelScalar()? },
+        unsafe { vol.GetMute()?.as_bool() }
+    );
+    let mut nonzero = 0;
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        nonzero += usize::from(cap.read(false)?.iter().any(|&v| v != 0));
+    }
+    println!("non-silent frames={nonzero}/100 drops={}", cap.drops);
+    drop(cap);
+    assert_eq!(roles()?, old);
+    Ok(())
 }
 
 pub(super) fn name(device: &IMMDevice) -> String {
@@ -83,7 +198,7 @@ fn send_level_works_without_com_or_a_virtual_device() -> Result<()> {
 fn default_render_loopback() -> Result<()> {
     let _com = Com::new()?;
     let source_id = id(&source()?.1)?;
-    let mut cap = Capture::new(true)?;
+    let mut cap = Capture::new(false)?;
     assert!(cap._route.is_none() && cap.vol.is_none());
     let mix_rate = unsafe {
         let fmt = cap.client.GetMixFormat()?;

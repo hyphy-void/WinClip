@@ -1,5 +1,6 @@
 """Client of the installed WinClip-UsbSession-v1 task, never elevated."""
 
+import os
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
@@ -16,6 +17,15 @@ PREFIX = "Global\\WinClip.USB."
 
 def installed():
     return getattr(sys, "frozen", False) and HELPER.is_file()
+
+
+def use_installed_task():
+    """The shared preview can reuse an existing user-mode installation."""
+    global HELPER
+    if not installed():
+        HELPER = Path(os.environ["ProgramW6432"]) / "WinClipUSB/usb/winclip-usb.exe"
+    if not installed():
+        raise RuntimeError("Install WinClip USB before using shared mode")
 
 
 def invoke(command):

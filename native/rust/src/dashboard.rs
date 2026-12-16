@@ -137,6 +137,7 @@ const UPDATE: i32 = 14;
 const SETTINGS: i32 = 15;
 const QUIT: i32 = 16;
 const AUTO_UPDATE: i32 = 17;
+const SOUND: i32 = 18;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -159,10 +160,10 @@ fn playback_control(s: &Connection) -> (Control, &'static str) {
     }
 }
 
-// Windows loses sight of the headset while WinUSB owns the adapter. Only the
-// worker can distinguish a pending dial from an active media stream.
+// Only the worker can distinguish a pending dial from an active media stream.
 fn usb_control(s: &Connection, streaming: bool) -> (Control, &'static str) {
     match (s.requested, s.busy, streaming) {
+        (true, _, true) if SHARED_USB => (Control::Disconnect, "停止 L2HC"),
         (true, _, true) => (Control::Disconnect, "停止镜像"),
         (true, _, false) => (Control::Cancel, "取消连接"),
         (false, true, _) => (Control::Busy, "正在恢复…"),
@@ -171,27 +172,63 @@ fn usb_control(s: &Connection, streaming: bool) -> (Control, &'static str) {
 }
 
 fn installed_usb() -> bool {
+    if SHARED_USB {
+        return std::env::var_os("ProgramW6432").is_some_and(|root| {
+            std::path::PathBuf::from(root)
+                .join("WinClipUSB/usb/winclip-usb.exe")
+                .is_file()
+        });
+    }
     std::env::current_exe()
         .is_ok_and(|exe| exe.with_file_name("usb").join("winclip-usb.exe").is_file())
 }
 
-fn confirm_usb() -> bool {
-    use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
-    let access = if installed_usb() {
+fn usb_notice(installed: bool) -> String {
+    let access = if installed {
         "切换与恢复适配器会使用安装时授权的任务。"
+    } else if SHARED_USB {
+        "共享便携版需要已安装的 WinClip 用户态任务和 USBip 客户端。"
     } else {
         "便携版会在连接和恢复时各请求一次管理员授权。"
     };
-    let message: Vec<_> = format!(
-        "WinClip 将独占这块蓝牙适配器，连接到它的键鼠和其他设备都会断开。请先准备其他输入设备。\n\n耳机会收到 Windows 默认输出的声音，原扬声器也可能同时播放。请先调低音量。\n\n{access}要继续连接吗？\0"
-    ).encode_utf16().collect();
+    let notice = if SHARED_USB {
+        "切换蓝牙适配器时，键鼠等设备会短暂断开，随后可在 Windows 中重连。\n\nWinClip 只发送「WinClip L2HC」独立输出的声音。为避免扬声器外放，连接、停止或切换采样率前请暂停播放，确认输出设备后再继续。"
+    } else {
+        "WinClip 将独占这块蓝牙适配器，连接到它的键鼠和其他设备都会断开。请先准备其他输入设备。\n\n耳机会收到 Windows 默认输出的声音，原扬声器也可能同时播放。请先调低音量。"
+    };
+    format!("{notice}\n\n{access}要继续连接吗？")
+}
+
+fn confirm_usb() -> bool {
+    use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+    let message: Vec<_> = usb_notice(installed_usb())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let title = if SHARED_USB {
+        w!("WinClip · 蓝牙共享实验版")
+    } else {
+        w!("WinClip · 用户态镜像")
+    };
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
             message.as_ptr(),
-            w!("WinClip · 用户态镜像"),
+            title,
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TASKMODAL | MB_SETFOREGROUND,
         ) == IDYES
+    }
+}
+
+#[cfg(feature = "user-mode")]
+#[test]
+fn usb_notice_matches_the_active_audio_route() {
+    for installed in [true, false] {
+        let notice = usb_notice(installed);
+        assert_eq!(notice.contains("便携版"), !installed);
+        assert_eq!(notice.contains("WinClip L2HC"), SHARED_USB);
+        assert_eq!(notice.contains("暂停"), SHARED_USB);
+        assert_eq!(notice.contains("默认输出"), !SHARED_USB);
     }
 }
 
@@ -465,7 +502,9 @@ impl Dashboard {
         let brand = header.nested(true, 0, 0);
         brand.label("WinClip", "brand");
         brand.label(
-            if USER_MODE {
+            if SHARED_USB {
+                "L2HC · 蓝牙共享实验版"
+            } else if USER_MODE {
                 "L2HC · 用户态镜像"
             } else {
                 "L2HC 协议补丁"
@@ -548,7 +587,9 @@ impl Dashboard {
         let panel = page.card("panel", 0);
         let header = panel.row();
         header.label(
-            if USER_MODE {
+            if SHARED_USB {
+                "蓝牙共享与独立输出"
+            } else if USER_MODE {
                 "蓝牙与声音镜像"
             } else {
                 "设备与驱动"
@@ -564,6 +605,9 @@ impl Dashboard {
         let device_note = panel.add(widget(14, "muted", "", 0), 0, 0);
         let row = panel.row();
         row.button("蓝牙设置", "", BT);
+        if SHARED_USB {
+            row.button("声音设置", "", SOUND);
+        }
         row.button("打开日志", "", LOG);
         row.space(0);
         row.button("退出服务", "", QUIT);
@@ -667,6 +711,7 @@ impl Dashboard {
     fn explain(&self) {
         let m = self.selected();
         let tip = match m {
+            0 if SHARED_USB => "自动切换 960 / 640 / 320 kbps，拥塞时降档。",
             0 => "自动在 960 与 640 kbps 之间切换。",
             48 => "48 kHz 仅开放 320 kbps 固定档。",
             960 => "以 640 kbps 起播，连接稳定后锁定 960 kbps。",
@@ -676,6 +721,8 @@ impl Dashboard {
             "播放中应用音质会短暂重连。"
         } else if (m == 48) == (MODE.load(SeqCst) == 48) {
             "仅切换码率时无需重连。"
+        } else if SHARED_USB {
+            "请先暂停，重连后确认输出再播放。"
         } else if installed_usb() {
             "切换采样率会短暂重连。"
         } else {
@@ -778,6 +825,10 @@ impl Dashboard {
             if data.action == Action::Configure {
                 self.output.text("蓝牙适配器尚未恢复");
                 self.device_note.text("请先退出 WinClip，确认没有其他播放器占用适配器。在程序目录运行 .\\WinClip.exe --restore。");
+            } else if SHARED_USB {
+                self.output
+                    .text(&format!("独立输出   {}", audio::output_name()));
+                self.device_note.text("连接时其他蓝牙设备会短暂断开，随后可在 Windows 中重连。仅发送 WinClip L2HC 的声音。\n为避免扬声器外放，切换前请暂停，确认输出设备后再播放。");
             } else {
                 self.output
                     .text(&format!("镜像来源   {}", audio::output_name()));
@@ -977,6 +1028,7 @@ impl Dashboard {
                 tray::login(Some(value != 0))?;
             }
             BT => tray::open("ms-settings:bluetooth")?,
+            SOUND if SHARED_USB => tray::open("ms-settings:sound")?,
             LOG => tray::open(&home().join("rust.log").to_string_lossy())?,
             UNINSTALL if !USER_MODE => tray::open_uninstaller()?,
             UPDATE if !USER_MODE => update::check(true),
@@ -1002,6 +1054,7 @@ pub struct Sample {
     pub frames: u64,
     pub rate: i16,
     pub high: i32,
+    pub low_frames: u64,
     pub down: u32,
     pub up: u32,
     pub pending: usize,
@@ -1012,11 +1065,7 @@ pub struct Sample {
 impl Sample {
     fn metrics(&self) -> [String; 6] {
         let share = self.high as f64 / self.frames as f64;
-        let avg = if self.rate == 320 {
-            320.
-        } else {
-            640. + 320. * share
-        };
+        let avg = 640. + 320. * (share - self.low_frames as f64 / self.frames as f64);
         [
             format!("{:.1}%", share * 100.),
             format!("{avg:.1}"),
@@ -1213,6 +1262,7 @@ fn render_dashboard() {
                 960
             },
             high: 7519,
+            low_frames: 0,
             down: 1,
             up: 1,
             peak: 12,
@@ -1233,7 +1283,9 @@ fn render_dashboard() {
         status: "L2HC 已启用   ·   960 kbps".into(),
     };
     for (index, theme) in [(1, "light"), (2, "dark")] {
-        let theme = if USER_MODE {
+        let theme = if SHARED_USB {
+            format!("shared-{theme}")
+        } else if USER_MODE {
             format!("usermode-{theme}")
         } else {
             theme.to_string()
@@ -1449,7 +1501,9 @@ fn render_dashboard() {
     d.bitrate.set("currentIndex", 1);
     d.explain();
     assert_eq!(d.selected(), 960);
-    let file = c(if USER_MODE {
+    let file = c(if SHARED_USB {
+        "../../build/rust-shared-fixed960-settings.png"
+    } else if USER_MODE {
         "../../build/rust-usermode-fixed960-settings.png"
     } else {
         "../../build/rust-fixed960-settings.png"
@@ -1485,6 +1539,7 @@ fn drag_refresh_budget() {
             frames: 25 * (i + 1),
             rate: 960,
             high: (25 * i) as i32,
+            low_frames: 0,
             down: 0,
             up: 0,
             pending: 1,

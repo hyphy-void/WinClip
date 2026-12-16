@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft,[switch]$UserMode)
+param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft,[switch]$UserMode,[switch]$SharedUsb)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -25,10 +25,12 @@ try {
     $env:L2HC_RC=(Get-Item "$sdk\bin\10.0.26100.0\x64\rc.exe").FullName
     $flags=@('--locked','--release')
     if ($Offline) {$flags+='--offline'}
+    if ($SharedUsb) { $UserMode=$true }
     if ($UserMode) {
         if ($ExperimentalFft) {throw 'Choose one experimental build at a time.'}
-        $flags+=@('--features','user-mode')
-        $out="$root\build\user-mode"
+        $feature=if ($SharedUsb) {'shared-usb'} else {'user-mode'}
+        $flags+=@('--features',$feature)
+        $out="$root\build\$feature"
         $PlayerOnly=$true
     }
     if ($ExperimentalFft) {
@@ -61,8 +63,16 @@ try {
         cmake -S "$root/native/usb" -B "$root/build/usb-session" -A x64
         cmake --build "$root/build/usb-session" --config Release
         ctest --test-dir "$root/build/usb-session" -C Release --output-on-failure
+        $defines=@()
         $installer="$root\build\WinClip-UserMode-Setup.exe"
-        makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" "$root\native\usb\setup.nsi"
+        if ($SharedUsb) {
+            if (Get-ChildItem -LiteralPath $out -Recurse -File -Filter 'usbip.exe') {
+                throw 'Install usbip-win2 separately. Do not include usbip.exe in the WinClip payload.'
+            }
+            $defines+='/DSHARED_USB'
+            $installer="$root\build\WinClip-Shared-Setup.exe"
+        }
+        makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" @defines "$root\native\usb\setup.nsi"
         Get-Item $installer | Select-Object FullName,Length
     } elseif (!$PlayerOnly) {
         & "$PSScriptRoot/notices.ps1" -Offline:$Offline

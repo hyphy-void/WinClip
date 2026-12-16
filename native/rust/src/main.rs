@@ -10,6 +10,7 @@ mod update;
 mod usb;
 
 const USER_MODE: bool = cfg!(feature = "user-mode");
+const SHARED_USB: bool = cfg!(feature = "shared-usb");
 use anyhow::{Result, ensure};
 use std::{
     io::Write,
@@ -173,6 +174,11 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
         let done = AtomicBool::new(false);
         let mut current = mode;
         let mut bitrate = codec::Bitrate::new(current);
+        // Only --test-stream retains timings. Measure the encoder separately
+        // from WASAPI, packetization, the pipe writer and controller credits.
+        let mut encode_us = Vec::with_capacity(limit as usize);
+        let mut writer_peak = 0;
+        let mut low_frames = 0;
         let (mut seq, mut ts, mut frames, mut high, mut nonzero, mut peak, mut late) =
             (0, 0u32, 0u64, 0, 0, 0, 0);
         let result = thread::scope(|scope| -> Result<()> {
@@ -216,7 +222,11 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                         bitrate = codec::Bitrate::new(current);
                     }
                     let rate = bitrate.rate();
+                    let timer = (limit != 0).then(Instant::now);
                     let data = enc.encode(pcm, rate)?;
+                    if let Some(start) = timer {
+                        encode_us.push(start.elapsed().as_micros());
+                    }
                     for (i, p) in codec::packets(data, mtu, &mut seq, ts)?
                         .into_iter()
                         .enumerate()
@@ -224,7 +234,9 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                         if i == 1 {
                             wait_until(deadline + Duration::from_millis(4))
                         }
-                        ensure!(queued.fetch_add(1, SeqCst) < 100, "send queue full");
+                        let waiting = queued.fetch_add(1, SeqCst) + 1;
+                        writer_peak = writer_peak.max(waiting);
+                        ensure!(waiting <= 100, "send queue full");
                         tx.try_send(p)
                             .map_err(|_| anyhow::anyhow!("sender stopped"))?;
                     }
@@ -232,14 +244,15 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                     peak = peak.max(pending);
                     frames += 1;
                     high += i32::from(rate == 960);
+                    low_frames += u64::from(rate == 320);
                     nonzero += i32::from(pcm.iter().any(|x| *x != 0));
                     bitrate.observe(pending, delayed || drops_before != cap.drops);
                     ts = ts.wrapping_add(hz / 100);
                     let changed = previous != rate;
-                    if previous == 960 && rate == 640 {
+                    if previous > rate {
                         down += 1;
                     }
-                    if previous == 640 && rate == 960 && down > 0 {
+                    if previous != 0 && previous < rate && down > 0 {
                         up += 1;
                     }
                     previous = rate;
@@ -253,6 +266,7 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                             frames,
                             rate,
                             high,
+                            low_frames,
                             down,
                             up,
                             pending,
@@ -291,6 +305,18 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             sent?;
             pump
         });
+        if !encode_us.is_empty() {
+            encode_us.sort_unstable();
+            let n = encode_us.len();
+            write_log(&format!(
+                "Encoder us n={n} mean={} p50={} p99={} max={} over_10ms={} writer_peak={writer_peak}",
+                encode_us.iter().sum::<u128>() / n as u128,
+                encode_us[(n - 1) / 2],
+                encode_us[(99 * n).div_ceil(100) - 1],
+                encode_us[n - 1],
+                encode_us.iter().filter(|&&t| t > 10_000).count(),
+            ));
+        }
         log(&format!(
             "frames={frames} high={high} nonzero={nonzero} peak={peak} late={late} drops={}",
             cap.drops
@@ -762,6 +788,11 @@ fn run() -> Result<()> {
             let _com = audio::Com::new()?;
             if USER_MODE {
                 usb::maintenance("--check")?;
+                if SHARED_USB {
+                    // The dedicated endpoint exists only in a live session.
+                    // A preflight must never sample an unrelated speaker.
+                    return Ok(());
+                }
             } else {
                 radio::device()?;
             }

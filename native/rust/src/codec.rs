@@ -132,6 +132,7 @@ pub struct Bitrate {
     hold: u32,
     stable: u32,
     dropped: bool,
+    shared_fallback: bool,
 }
 impl Bitrate {
     pub fn new(mode: usize) -> Self {
@@ -142,6 +143,7 @@ impl Bitrate {
     }
     pub fn rate(&self) -> i16 {
         match self.mode {
+            0 if self.shared_fallback => 320,
             0 | 960 if self.high => 960,
             0 | 960 | 640 => 640,
             _ => 320,
@@ -153,6 +155,32 @@ impl Bitrate {
         }
         let guarding = self.startup < NORMAL_START;
         self.startup = (self.startup + 1).min(NORMAL_START);
+        if crate::SHARED_USB && self.mode == 0 && !self.high {
+            // A second Windows A2DP stream can exhaust the airtime even at
+            // 640. Avoid oscillation by requiring five clean seconds at 320.
+            if self.shared_fallback {
+                self.clean = if q <= 5 && !disrupted {
+                    self.clean + 1
+                } else {
+                    0
+                };
+                if self.clean >= 500 {
+                    self.shared_fallback = false;
+                    self.clean = 0;
+                    self.low = 0;
+                }
+                return;
+            }
+            self.busy = if q >= 12 { self.busy + 1 } else { 0 };
+            if q >= 20 || self.busy >= 10 {
+                self.shared_fallback = true;
+                self.dropped = true;
+                self.hold = self.hold.max(1500);
+                self.busy = 0;
+                self.clean = 0;
+                return;
+            }
+        }
         if self.high {
             if self.mode == 960 && !guarding {
                 return; // fixed mode has completed its startup trial
@@ -308,6 +336,31 @@ fn lower_modes_do_not_ramp() {
             a.observe(1, false);
         }
     }
+}
+#[test]
+fn shared_link_can_back_off_below_640_without_changing_fixed_modes() {
+    let mut auto = Bitrate::new(0);
+    auto.observe(20, false);
+    assert_eq!(auto.rate(), if crate::SHARED_USB { 320 } else { 640 });
+    if crate::SHARED_USB {
+        for _ in 0..499 {
+            auto.observe(1, false);
+        }
+        auto.observe(6, false);
+        for _ in 0..499 {
+            auto.observe(1, false);
+        }
+        assert_eq!(auto.rate(), 320);
+        auto.observe(1, false);
+        assert_eq!(auto.rate(), 640);
+        for _ in 0..10 {
+            auto.observe(12, false);
+        }
+        assert_eq!(auto.rate(), 320);
+    }
+    let mut fixed = Bitrate::new(640);
+    fixed.observe(44, false);
+    assert_eq!(fixed.rate(), 640);
 }
 #[test]
 fn switches() {

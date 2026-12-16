@@ -412,7 +412,7 @@ async def stream_audio(conn, proto, ep, info, args):
 
 
 @asynccontextmanager
-async def connection(address, sync=False):
+async def connection(address, sync=False, *, shared=False):
     config = device.DeviceConfiguration(
         name="L2HC Windows",
         class_of_device=0x20010C,
@@ -448,7 +448,13 @@ async def connection(address, sync=False):
                     temp.write_text(json.dumps(record), encoding="utf8")
                     temp.replace(path)
                 print("L2HC offer confirmed", result[2].hex())
-                yield conn, *result
+                if shared:
+                    from shared_radio import share
+
+                    async with share(usb, conn):
+                        yield conn, *result
+                else:
+                    yield conn, *result
             finally:
                 if conn.handle in dev.connections:
                     await asyncio.wait_for(conn.disconnect(), 4)
