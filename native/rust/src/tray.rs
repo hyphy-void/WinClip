@@ -333,6 +333,11 @@ pub fn drivers(args: &[String]) -> Result<()> {
     }
     std::process::exit(code as i32)
 }
+fn tooltip() -> Vec<u16> {
+    let model = connection().model();
+    wide(&format!("WinClip · {model}   |   {}", dashboard::status()))
+}
+
 fn icon(hwnd: HWND, action: u32) -> bool {
     unsafe {
         let mut n = NOTIFYICONDATAW {
@@ -347,10 +352,7 @@ fn icon(hwnd: HWND, action: u32) -> bool {
         if n.hIcon.is_null() {
             n.hIcon = LoadIconW(null_mut(), IDI_APPLICATION)
         }
-        let tip = wide(&format!(
-            "WinClip · FreeClip 2   |   {}",
-            dashboard::status()
-        ));
+        let tip = tooltip();
         n.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(action, &n) != 0
     }
@@ -485,10 +487,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             WM_TIMER if wp == 2 && !USER_MODE => update::check(false),
             WM_TIMER | REFRESH => {
                 dashboard::tick();
-                let text = wide(&format!(
-                    "WinClip · FreeClip 2   |   {}",
-                    dashboard::status()
-                ));
+                let text = tooltip();
                 let mut old = [0u16; 128];
                 GetWindowTextW(hwnd, old.as_mut_ptr(), 128);
                 if old[..text.len()] != text {

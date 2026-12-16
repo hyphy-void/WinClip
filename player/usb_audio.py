@@ -1,4 +1,4 @@
-"""Local USB Audio Class 1.0 render-only headphones for the USB/IP experiment.
+"""Local USB Audio Class 2.0 render-only headphones for the USB/IP experiment.
 
 Windows renders to this silent sink. The player samples the endpoint via
 WASAPI loopback, so the USB server discards PCM after clocking each transfer.
@@ -19,17 +19,21 @@ else:
 # https://pid.codes/1209/0002/ is non-unique and for private testing only.
 # Replace with an allocated ID before distributing a device.
 VID, PID = AUDIO
-PRODUCT, SERIAL = "WinClip L2HC", "WinClipAudio01"
+# Windows combines the Bluetooth endpoint label with this USB product in
+# parentheses. Use a fresh serial to avoid the previous numbered adapter.
+# Keep the product and serial in sync with mirror.rs.
+PRODUCT, SERIAL = "L2HC", "WinClipAudio04"
 OUT = 0x01
+CLOCK = 3
 FRAME_BYTES = 6  # stereo, packed signed 24-bit PCM
 DEVICE = struct.pack(
     "<BBHBBBBHHHBBBB",
     18,
     1,
     0x0200,
-    0,
-    0,
-    0,
+    0xEF,  # composite device with an interface association descriptor
+    2,
+    1,
     64,
     VID,
     PID,
@@ -39,7 +43,7 @@ DEVICE = struct.pack(
     3,
     1,
 )
-QUALIFIER = bytes([10, 6, 0, 2, 0, 0, 0, 64, 1, 0])
+QUALIFIER = bytes([10, 6, 0, 2, 0xEF, 2, 1, 64, 1, 0])
 
 
 def configuration(rate: int, *, other_speed: bool = False) -> bytes:
@@ -49,24 +53,27 @@ def configuration(rate: int, *, other_speed: bool = False) -> bytes:
     interval = 1 if other_speed else 4
     samples = rate // 1000
     # No hardware volume or mute. Leave attenuation to the Windows mixer.
+    # UAC2 keeps the headphone terminal without the UAC1 driver's system
+    # effects. Both terminals use one fixed clock synchronized to USB SOF.
     # fmt: off
-    terminals = bytes([
-        12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0,  # USB input #1, front L/R
-        9, 0x24, 3, 2, 2, 3, 0, 1, 2,             # headphones #2 from #1
+    entities = bytes([
+        8, 0x24, 10, CLOCK, 5, 1, 0, 0,  # read-only frequency
+        17, 0x24, 2, 1, 1, 1, 0, CLOCK, 2, 3, 0, 0, 0, 0, 0, 0, 0,  # USB input
+        12, 0x24, 3, 2, 2, 3, 0, 1, CLOCK, 0, 0, 2,  # headphones from #1
     ])
     body = (
         bytes([
-            9, 4, 0, 0, 0, 1, 1, 0, 2,  # AudioControl, no interrupt pipe
-            9, 0x24, 1, 0, 1, 9 + len(terminals), 0, 1, 1,
-        ]) + terminals + bytes([
-            9, 4, 1, 0, 0, 1, 2, 0, 0,  # AudioStreaming alt 0, idle
-            9, 4, 1, 1, 1, 1, 2, 0, 0,  # AudioStreaming alt 1, playback
-            7, 0x24, 1, 1, 1, 1, 0,     # link terminal #1, PCM
-            11, 0x24, 2, 1, 2, 3, 24, 1,
+            8, 11, 0, 2, 1, 0, 0x20, 2,  # one UAC2 function, two interfaces
+            9, 4, 0, 0, 0, 1, 1, 0x20, 2,  # AudioControl
+            9, 0x24, 1, 0, 2, 4, 9 + len(entities), 0, 0,
+        ]) + entities + bytes([
+            9, 4, 1, 0, 0, 1, 2, 0x20, 0,  # AudioStreaming alt 0, idle
+            9, 4, 1, 1, 1, 1, 2, 0x20, 0,  # AudioStreaming alt 1, playback
+            16, 0x24, 1, 1, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,  # PCM, L/R
+            6, 0x24, 2, 1, 3, 24,  # Type I, packed 24-bit
         ])
-        + rate.to_bytes(3, "little")
-        + struct.pack("<BBBBHBBB", 9, 5, OUT, 0x09, samples * FRAME_BYTES, interval, 0, 0)
-        + bytes([7, 0x25, 1, 1, 0, 0, 0])  # sampling frequency control
+        + struct.pack("<BBBBHB", 7, 5, OUT, 0x0D, samples * FRAME_BYTES, interval)
+        + bytes([8, 0x25, 1, 0, 0, 0, 0, 0])
     )
     # fmt: on
     kind = 7 if other_speed else 2
@@ -103,18 +110,11 @@ class UsbAudio(Device):
                 return QUALIFIER[:length]
             if value == 0x0700:
                 return configuration(self.rate, other_speed=True)[:length]
-        if kind in (0x22, 0xA2):  # class endpoint request, sampling frequency
-            if (value, index, length) != (0x0100, OUT, 3):
-                raise Stall()
-            frequency = self.rate.to_bytes(3, "little")
-            if kind == 0x22 and request == 1 and data == frequency:
-                return b""
-            if kind == 0xA2 and not data:
-                if request in (0x81, 0x82, 0x83):  # CUR, MIN, MAX
-                    return frequency
-                if request == 0x84:  # RES
-                    return b"\x01\x00\x00"
-            raise Stall()
+        if (kind, value, index) == (0xA1, 0x0100, CLOCK << 8) and not data:
+            if request == 1 and length == 4:  # CUR
+                return struct.pack("<I", self.rate)
+            if request == 2:  # RANGE, one discrete frequency
+                return struct.pack("<HIII", 1, self.rate, self.rate, 0)[:length]
         reply = await super().control(setup, data)
         if (kind, request) == (0, 9) or (kind, request, index) == (1, 11, 1):
             self.deadline = None

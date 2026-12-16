@@ -132,7 +132,7 @@ pub fn output_name() -> String {
     if s.is_empty() {
         if crate::USER_MODE {
             if crate::SHARED_USB {
-                "WinClip L2HC"
+                "L2HC 耳机"
             } else {
                 "默认播放设备"
             }
@@ -165,6 +165,33 @@ const ADAPTER_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
     pid: 6,
 };
+const HEADPHONE_ICON: &str = r"%windir%\system32\mmres.dll,-3031";
+
+fn update_string(
+    props: &IPropertyStore,
+    key: &PROPERTYKEY,
+    value: &str,
+    write: impl FnOnce(&PROPERTYKEY, &PROPVARIANT) -> Result<()>,
+) -> Result<()> {
+    if unsafe { props.GetValue(key) }
+        .ok()
+        .and_then(|v| text(&v).ok())
+        .as_deref()
+        == Some(value)
+    {
+        return Ok(());
+    }
+    let mut wide = PROPVARIANT::default();
+    unsafe {
+        PropVariantChangeType(
+            &mut wide,
+            &PROPVARIANT::from(value),
+            PROPVAR_CHANGE_FLAGS(0),
+            VT_LPWSTR,
+        )?;
+    }
+    write(key, &wide)
+}
 
 #[test]
 fn republished_speakers_recover_even_if_headset_name_arrives_late() -> Result<()> {
@@ -208,7 +235,7 @@ struct Route {
 }
 impl Route {
     // Windows 11 IPolicyConfig::SetPropertyValue, normal (non-FX) store.
-    // Only called on the unique ROOT\L2hcAudio render endpoint.
+    // Only for our verified render endpoint. Shared USB sets the label alone.
     fn property(&self, key: &PROPERTYKEY, value: &PROPVARIANT) -> Result<()> {
         unsafe {
             type Set = unsafe extern "system" fn(
@@ -229,22 +256,7 @@ impl Route {
         peer: Option<&str>,
         write: impl Fn(&PROPERTYKEY, &PROPVARIANT) -> Result<()>,
     ) -> Result<()> {
-        let read = |k: &PROPERTYKEY| -> Result<String> { text(&unsafe { props.GetValue(k)? }) };
-        let update = |key: &PROPERTYKEY, s: &str| -> Result<()> {
-            if read(key).as_deref().ok() != Some(s) {
-                let mut v = PROPVARIANT::default();
-                unsafe {
-                    PropVariantChangeType(
-                        &mut v,
-                        &PROPVARIANT::from(s),
-                        PROPVAR_CHANGE_FLAGS(0),
-                        VT_LPWSTR,
-                    )?;
-                }
-                write(key, &v)?;
-            }
-            Ok(())
-        };
+        let update = |key: &PROPERTYKEY, s: &str| update_string(props, key, s, &write);
         let form = unsafe { props.GetValue(&PKEY_AudioEndpoint_FormFactor)? };
         if unsafe { PropVariantToUInt32(&form)? } != Headphones.0 as u32 {
             write(
@@ -259,10 +271,7 @@ impl Route {
             "{DFF21CE2-F70F-11D0-B917-00A0C9223196}",
         )?;
         update(&PKEY_Device_DeviceDesc, "耳机")?;
-        update(
-            &PKEY_DeviceClass_IconPath,
-            r"%windir%\system32\mmres.dll,-3031",
-        )?;
+        update(&PKEY_DeviceClass_IconPath, HEADPHONE_ICON)?;
         // Windows builds the localized display string from DeviceDesc and
         // the endpoint adapter name. Keep a previously resolved name offline.
         if let Some(peer) = peer {

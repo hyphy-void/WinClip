@@ -272,7 +272,6 @@ QWidget* qt_widget(int type,const char* name,const char* text,int event){
             art->setParent(row);
             art->move(9,8);
             art->setFixedSize(58,40);
-            row->setAccessibleName("FreeClip 2 · 打开主界面");
             row->setToolTip("打开主界面");
         }
         QObject::connect(row,&QPushButton::clicked,[row,event](bool checked){
@@ -298,6 +297,13 @@ void qt_layout(QBoxLayout* parent,QBoxLayout* child,int stretch){
     else if(stretch>0)parent->addSpacing(stretch);else parent->addStretch();
 }
 void qt_page(QStackedWidget* stack,QWidget* page){stack->addWidget(page);}
+void qt_menu_model(QWidget* w,const char* model){
+    const auto title=QString::fromUtf8(model);
+    if(w->property("model").toString()==title) return;
+    w->setProperty("model",title);
+    w->setAccessibleName(title+" · 打开主界面");
+    w->update();
+}
 void qt_text(QWidget* w,const char* s){
     const auto text=QString::fromUtf8(s);
     if(w->objectName()=="sound"){

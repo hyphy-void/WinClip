@@ -3,6 +3,7 @@
 import runpy
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -12,6 +13,31 @@ USB = [(2, "usbip://127.0.0.1:64017/1856-123456789")]
 
 
 class ResidentTests(unittest.TestCase):
+    def test_bluetooth_output_label(self):
+        devices = [
+            SimpleNamespace(id=i, name=name, channels=2)
+            for i, name in enumerate(
+                [
+                    "HUAWEI FreeClip 2 (L2HC)",
+                    "耳机 (HUAWEI FreeClip 2 Hands-Free)",
+                    "Other (L2HC)",
+                    "HUAWEI FreeClip 2 (2- L2HC)",
+                    "HUAWEI FreeClip (L2HC)",
+                    "HUAWEI FreeClip 1 (L2HC)",
+                    "HUAWEI FreeClip 20 (L2HC)",
+                ]
+            )
+        ]
+        sc = SimpleNamespace(
+            all_speakers=lambda: devices, default_speaker=lambda: devices[0]
+        )
+        args = SimpleNamespace(bluetooth_id="1209:0001", audio_id="1209:0002")
+        with (
+            patch("subprocess.check_output", return_value=b""),
+            patch("subprocess.CREATE_NO_WINDOW", 0, create=True),
+        ):
+            self.assertEqual(probe["snapshot"](sc, args)[1], [0, 3, 4, 5])
+
     def test_only_local_matching_hci(self):
         report = """Imported USB devices
 ====================

@@ -69,6 +69,7 @@ enum Calls {
     Unavailable,
 }
 struct Connection {
+    headset: Option<radio::FreeClip>,
     calls: Calls,
     resident: bool,
     restore_requested: bool,
@@ -82,8 +83,18 @@ struct Connection {
     disconnect: Option<u64>,
 }
 impl Connection {
+    fn model(&self) -> &'static str {
+        // The legacy driver installer only supports the second generation.
+        if USER_MODE {
+            self.headset.map_or("FreeClip", |peer| peer.model)
+        } else {
+            "FreeClip 2"
+        }
+    }
+
     const fn new() -> Self {
         Self {
+            headset: None,
             calls: Calls::Off,
             resident: false,
             restore_requested: false,

@@ -40,6 +40,30 @@ def setUpModule():
 
 
 class BridgeTests(unittest.TestCase):
+    @patch.object(launch.subprocess, "check_output")
+    def test_freeclip_generations(self, probe):
+        for name in (b"HUAWEI FreeClip", b"Huawei FreeClip 1", b"HUAWEI FREECLIP 2"):
+            with self.subTest(name=name):
+                probe.return_value = (
+                    b"0011223344ab  remembered   " + name + b"\r\n"
+                    b"0011223344AB  connected    " + name + b"\r\n"
+                    b"112233445566  connected    HUAWEI FreeClip 20\r\n"
+                )
+                self.assertEqual(launch.paired(), "00:11:22:33:44:AB")
+
+    @patch.object(launch.subprocess, "check_output")
+    def test_freeclip_requires_one_unambiguous_peer(self, probe):
+        for output in (
+            b"001122334455  connected    HUAWEI FreeClip 2 (L2HC)\n",
+            (
+                b"001122334455  remembered   HUAWEI FreeClip\n"
+                b"112233445566  connected    HUAWEI FreeClip 2\n"
+            ),
+        ):
+            probe.return_value = output
+            with self.assertRaisesRegex(RuntimeError, "exactly one"):
+                launch.paired()
+
     def test_installed_task_releases_on_failure_and_can_restore_only(self):
         import threading
 

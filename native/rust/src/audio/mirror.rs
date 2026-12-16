@@ -20,7 +20,7 @@ pub(super) fn source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
     }
 }
 
-const USB_NAME: &str = "WinClip L2HC";
+const USB_NAME: &str = "L2HC";
 
 fn audio_usb_prefix() -> String {
     // Source builds use the non-unique private test PID. The distribution
@@ -32,11 +32,11 @@ fn audio_usb_prefix() -> String {
 
 fn winclip_usb(name: &str, interface: &str, composite: &str) -> bool {
     let prefix = audio_usb_prefix();
-    (name == USB_NAME || name == "WinClip L2HC (WinClip L2HC)")
+    name == USB_NAME
         && interface
             .to_ascii_uppercase()
             .starts_with(&format!(r"{prefix}&MI_00\"))
-        && composite.eq_ignore_ascii_case(&format!(r"{prefix}\WinClipAudio01"))
+        && composite.eq_ignore_ascii_case(&format!(r"{prefix}\WinClipAudio04"))
 }
 
 // The lab PID is shared. Verify both ancestors of the active MMDevice,
@@ -69,12 +69,19 @@ fn active_shared(en: &IMMDeviceEnumerator) -> Result<Option<IMMDevice>> {
     let mut found = None;
     for i in 0..unsafe { endpoints.GetCount()? } {
         let device = unsafe { endpoints.Item(i)? };
-        let label = name(&device);
-        if label.starts_with(USB_NAME)
+        // UAC2 localizes the endpoint label ("Headphones", "耳机", ...).
+        // The adapter property keeps the USB product name across languages.
+        let adapter = unsafe {
+            device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|p| p.GetValue(&ADAPTER_NAME))
+        };
+        if let Some(label) = adapter.ok().and_then(|v| text(&v).ok())
+            && label == USB_NAME
             && let Some((interface, composite)) = usb_parents(&device)
             && winclip_usb(&label, &interface, &composite)
         {
-            ensure!(found.is_none(), "发现多个 WinClip L2HC 播放设备");
+            ensure!(found.is_none(), "发现多个 L2HC 播放设备");
             found = Some(device);
         }
     }
@@ -82,12 +89,24 @@ fn active_shared(en: &IMMDeviceEnumerator) -> Result<Option<IMMDevice>> {
 }
 
 // The dashboard must not wait for USB enumeration, or fall back to a
-// different endpoint while the virtual headphones are reconnecting.
+// different endpoint while the virtual output is reconnecting.
 pub(super) fn shared_volume() -> Result<IAudioEndpointVolume> {
     let en: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let d = active_shared(&en)?.ok_or_else(|| anyhow::anyhow!("WinClip L2HC 未就绪"))?;
+    let d = active_shared(&en)?.ok_or_else(|| anyhow::anyhow!("L2HC 播放设备未就绪"))?;
     Ok(unsafe { d.Activate(CLSCTX_ALL, None)? })
+}
+
+// Windows appends the USB product as " (L2HC)". Keep the previous label
+// when the paired name is temporarily unavailable during a reconnect.
+fn label_output(en: &IMMDeviceEnumerator, device: &IMMDevice) -> Result<()> {
+    let Some(peer) = crate::radio::freeclip_name() else {
+        return Ok(());
+    };
+    let props = unsafe { device.OpenPropertyStore(STGM_READ)? };
+    update_string(&props, &PKEY_Device_DeviceDesc, &peer, |key, value| {
+        Route::prepare(en.clone(), device)?.property(key, value)
+    })
 }
 
 pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
@@ -97,11 +116,14 @@ pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
     let start = Instant::now();
     loop {
         if let Some(device) = active_shared(&en)? {
+            if let Err(e) = label_output(&en, &device) {
+                crate::write_log(&format!("WinClip USB name: {e}"));
+            }
             return Ok((en, device));
         }
         ensure!(
             start.elapsed() < Duration::from_secs(5),
-            "未找到 WinClip L2HC USB 耳机"
+            "未找到 L2HC USB 播放设备"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -111,16 +133,17 @@ pub(super) fn shared_source() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
 fn require_both_usb_ancestors_and_the_product_name() {
     let prefix = audio_usb_prefix();
     let interface = &format!(r"{prefix}&MI_00\3&513996f&0&0000");
-    let composite = &format!(r"{prefix}\WINCLIPAUDIO01");
+    let composite = &format!(r"{prefix}\WINCLIPAUDIO04");
+    assert!(winclip_usb(USB_NAME, interface, composite));
+    assert!(!winclip_usb(
+        USB_NAME,
+        interface,
+        &format!(r"{prefix}\WinClipAudio03")
+    ));
     assert!(!winclip_usb(
         USB_NAME,
         interface,
         &composite.replace("PID_", "PID_0")
-    ));
-    assert!(winclip_usb(
-        "WinClip L2HC (WinClip L2HC)",
-        interface,
-        composite
     ));
     assert!(!winclip_usb(USB_NAME, interface, &format!("{composite}2")));
     assert!(!winclip_usb(
@@ -136,7 +159,14 @@ fn require_both_usb_ancestors_and_the_product_name() {
 #[ignore = "requires attached WinClip USB headphones and Windows render endpoints"]
 fn shared_render_loopback() -> Result<()> {
     let _com = Com::new()?;
-    let (en, _) = shared_source()?;
+    let (en, device) = shared_source()?;
+    let peer = crate::radio::freeclip_name().expect("paired Bluetooth name");
+    assert_eq!(name(&device), format!("{peer} (L2HC)"));
+    let props = unsafe { device.OpenPropertyStore(STGM_READ)? };
+    let icon = unsafe { props.GetValue(&PKEY_DeviceClass_IconPath)? };
+    assert_eq!(text(&icon)?, HEADPHONE_ICON);
+    let form = unsafe { props.GetValue(&PKEY_AudioEndpoint_FormFactor)? };
+    assert_eq!(unsafe { PropVariantToUInt32(&form)? }, Headphones.0 as u32);
     let roles = || -> Result<_> {
         [eConsole, eMultimedia, eCommunications]
             .into_iter()

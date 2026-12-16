@@ -13,7 +13,7 @@ pub fn freeclip() -> Result<u64> {
     // BTHUSB may be started a little before the pairing cache reappears.
     let start = Instant::now();
     loop {
-        match radio::freeclip_address() {
+        match radio::freeclip().map(|peer| peer.address) {
             Err(_)
                 if start.elapsed() < Duration::from_secs(2) && !crate::STOP.load(crate::SeqCst) =>
             {
@@ -368,11 +368,8 @@ fn check_audio(expect_freeclip: bool, duplex: bool) -> Result<()> {
         );
         let name = String::from_utf16_lossy(&info.szName);
         ensure!(
-            !name
-                .trim_end_matches('\0')
-                .trim()
-                .eq_ignore_ascii_case("HUAWEI FreeClip 2"),
-            "use native_call_link for FreeClip 2"
+            radio::freeclip_model(name.trim_end_matches('\0')).is_none(),
+            "use native_call_link for FreeClip"
         );
     }
     let (speaker, microphone) = wait_endpoints(peer, duplex)?;

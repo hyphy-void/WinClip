@@ -1,4 +1,4 @@
-"""USB Audio Class 1 control and playback tests. No driver or hardware access."""
+"""USB Audio Class 2 control and playback tests. No driver or hardware access."""
 
 import asyncio
 import struct
@@ -25,14 +25,15 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(dev.speed, 3)
             device = await descriptor(0x100)
+            self.assertEqual(device[4:7], bytes([0xEF, 2, 1]))
             self.assertEqual(struct.unpack_from("<HH", device, 8), (0x1209, 2))
+            self.assertEqual((await descriptor(0x302))[2:].decode("utf-16le"), "L2HC")
             self.assertEqual(
-                (await descriptor(0x302))[2:].decode("utf-16le"), "WinClip L2HC"
+                (await descriptor(0x303))[2:].decode("utf-16le"), "WinClipAudio04"
             )
             self.assertEqual(
-                (await descriptor(0x303))[2:].decode("utf-16le"), "WinClipAudio01"
+                (await descriptor(0x600))[:8], bytes([10, 6]) + device[2:8]
             )
-            self.assertEqual((await descriptor(0x600))[:2], bytes([10, 6]))
             for kind, interval in [(2, 4), (7, 1)]:
                 header = await descriptor(kind << 8, 9)
                 self.assertEqual(header[1], kind)
@@ -46,23 +47,51 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(2 <= n <= len(config))
                     pieces.append(config[:n])
                     config = config[n:]
-                _, control, ac, src, sink, idle, active, link, fmt, ep, cs = pieces
-                self.assertEqual(control[2:8], bytes([0, 0, 0, 1, 1, 0]))
+                (
+                    _,
+                    iad,
+                    control,
+                    ac,
+                    clock,
+                    src,
+                    sink,
+                    idle,
+                    active,
+                    link,
+                    fmt,
+                    ep,
+                    cs,
+                ) = pieces
+                self.assertEqual(iad[1:7], bytes([11, 0, 2, 1, 0, 0x20]))
+                self.assertEqual(control[2:8], bytes([0, 0, 0, 1, 1, 0x20]))
+                self.assertEqual(ac[3:6], bytes([0, 2, 4]))
                 self.assertEqual(
-                    int.from_bytes(ac[5:7], "little"), len(ac + src + sink)
+                    int.from_bytes(ac[6:8], "little"), len(ac + clock + src + sink)
                 )
+                self.assertEqual(clock[2:6], bytes([10, 3, 5, 1]))
+                self.assertEqual(src[7], clock[3])
+                self.assertEqual(sink[8], clock[3])
                 self.assertEqual(src[3:6], bytes([1, 1, 1]))
-                self.assertEqual(sink[4:8], bytes([2, 3, 0, 1]))
-                self.assertEqual(idle[2:5], bytes([1, 0, 0]))
-                self.assertEqual(active[2:8], bytes([1, 1, 1, 1, 2, 0]))
+                self.assertEqual(int.from_bytes(sink[4:6], "little"), 0x0302)
+                self.assertEqual(sink[6:8], bytes([0, src[3]]))
+                self.assertEqual(idle[2:8], bytes([1, 0, 0, 1, 2, 0x20]))
+                self.assertEqual(active[2:8], bytes([1, 1, 1, 1, 2, 0x20]))
                 self.assertEqual(link[3], src[3])
-                self.assertEqual(fmt[3:8], bytes([1, 2, 3, 24, 1]))
-                self.assertEqual(int.from_bytes(fmt[8:], "little"), rate)
+                self.assertEqual(link[5:12], bytes([1, 1, 0, 0, 0, 2, 3]))
+                self.assertEqual(fmt[3:], bytes([1, 3, 24]))
                 self.assertEqual(
-                    struct.unpack("<BBBBHBBB", ep),
-                    (9, 5, 1, 9, rate // 1000 * 6, interval, 0, 0),
+                    struct.unpack("<BBBBHB", ep),
+                    (7, 5, 1, 13, rate // 1000 * 6, interval),
                 )
-                self.assertEqual(cs[:4], bytes([7, 0x25, 1, 1]))
+                self.assertEqual(cs[:4], bytes([8, 0x25, 1, 0]))
+
+            current = await dev.control(setup(0xA1, 1, 0x100, 0x300, 4), b"")
+            self.assertEqual(current, struct.pack("<I", rate))
+            for length in (2, 14, 256):
+                ranges = await dev.control(setup(0xA1, 2, 0x100, 0x300, length), b"")
+                self.assertEqual(
+                    ranges, struct.pack("<HIII", 1, rate, rate, 0)[:length]
+                )
 
     async def test_controls(self):
         dev = UsbAudio()
@@ -72,18 +101,13 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await dev.control(alt, b""), b"\0")
         await dev.control(setup(1, 11, 1, 1), b"")
         self.assertEqual(await dev.control(alt, b""), b"\1")
-        frequency = (96000).to_bytes(3, "little")
-        write = setup(0x22, 1, 0x100, OUT, 3)
-        await dev.control(write, frequency)
-        for request in [0x81, 0x82, 0x83]:
-            self.assertEqual(
-                await dev.control(setup(0xA2, request, 0x100, OUT, 3), b""), frequency
-            )
         for command, payload in [
-            (write, (48000).to_bytes(3, "little")),
-            (setup(0x22, 1, 0x100, 0x81, 3), frequency),
+            (setup(0x21, 1, 0x100, 0x300, 4), struct.pack("<I", 48000)),
+            (setup(0xA1, 1, 0x100, 0x301, 4), b""),
+            (setup(0xA1, 1, 0x100, 0x300, 3), b""),
+            (setup(0xA1, 2, 0x200, 0x300, 14), b""),
             (setup(1, 11, 2, 1), b""),
-            (setup(0xA2, 0x81, 0x100, OUT, 2), b""),
+            (setup(0xA2, 0x81, 0x100, OUT, 3), b""),
             (b"\0", b""),
         ]:
             with self.assertRaises(Stall):

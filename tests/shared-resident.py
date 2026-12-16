@@ -65,7 +65,10 @@ def snapshot(sc, args):
     bose, winclip = [], []
     for device in speakers:
         name = device.name.casefold()
-        if "winclip l2hc" in name:
+        if (
+            re.fullmatch(r"huawei freeclip(?: [12])? \((?:\d+- )?l2hc\)", name)
+            and device.channels == 2
+        ):
             winclip.append(device.id)
         if (
             "bose quietcomfort 45" in name

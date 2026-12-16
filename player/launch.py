@@ -84,13 +84,21 @@ def paired():
     output = subprocess.check_output(
         [PROBE, "--list"], creationflags=subprocess.CREATE_NO_WINDOW
     ).decode("ascii", errors="replace")
-    peers = re.findall(
-        r"(?im)^([0-9a-f]{12})\s+(?:remembered|connected)\s+HUAWEI FreeClip 2\s*$",
-        output,
+    # Match radio::freeclip_model and count a paired address only once.
+    device = re.compile(
+        r"([0-9a-f]{12})\s+(?:remembered|connected)\s+HUAWEI FreeClip(?: [12])?\s*",
+        re.IGNORECASE,
     )
+    peers = {
+        match[1].upper()
+        for line in output.splitlines()
+        if (match := device.fullmatch(line))
+    }
     if len(peers) != 1:
-        raise RuntimeError("Pair exactly one FreeClip 2 in Windows before starting")
-    return ":".join(re.findall("..", peers[0])).upper()
+        raise RuntimeError(
+            "Pair exactly one FreeClip or FreeClip 2 in Windows before starting"
+        )
+    return ":".join(re.findall("..", peers.pop()))
 
 
 def restore():
@@ -155,10 +163,10 @@ def verify_restored(record):
             creationflags=subprocess.CREATE_NO_WINDOW,
         ).stdout
         if record["peer"].replace(":", "").encode() + b"  connected" in devices:
-            print("FreeClip 2 reconnected to Windows.")
+            print("FreeClip reconnected to Windows.")
             return
         time.sleep(1)
-    print("Windows Bluetooth restored. FreeClip 2 not yet connected.")
+    print("Windows Bluetooth restored. FreeClip not yet connected.")
 
 
 def preflight():

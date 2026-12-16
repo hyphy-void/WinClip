@@ -271,8 +271,26 @@ pub fn name() -> Option<String> {
         0 => installed_peer()?,
         active => active,
     };
+    peer_name(address)
+}
+
+fn peer_name(address: u64) -> Option<String> {
     let node = peer_node(address, r"BTHENUM\DEV_", r"\")?;
     node_string(node, &DEVPKEY_Device_FriendlyName)
+}
+
+// Shared USB has no L2hcBth interface. Resolve the same paired headset as
+// the shared bridge, even while Windows is rebuilding its Bluetooth nodes.
+pub fn freeclip_name() -> Option<String> {
+    let selected = crate::connection().headset;
+    let address = selected.or_else(|| freeclip().ok())?.address;
+    peer_name(address).or_else(|| {
+        let info = paired_info(address).ok()?;
+        let end = info.szName.iter().position(|&c| c == 0)?;
+        let name = String::from_utf16_lossy(&info.szName[..end]);
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    })
 }
 #[test]
 #[ignore = "requires a configured L2hcBth headset with a Windows friendly name"]
@@ -511,7 +529,43 @@ pub fn reconnect_hands_free(peer: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn freeclip_address() -> Result<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeClip {
+    pub address: u64,
+    pub model: &'static str,
+}
+
+// Match the entire paired name, as in player/launch.py. The original
+// FreeClip usually has no generation suffix. Never guess from a MAC prefix.
+pub fn freeclip_model(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("HUAWEI FreeClip")
+        || name.eq_ignore_ascii_case("HUAWEI FreeClip 1")
+    {
+        Some("FreeClip 1")
+    } else if name.eq_ignore_ascii_case("HUAWEI FreeClip 2") {
+        Some("FreeClip 2")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn paired_freeclip_models() {
+    assert_eq!(freeclip_model(" HUAWEI FreeClip "), Some("FreeClip 1"));
+    assert_eq!(freeclip_model("Huawei FreeClip 1"), Some("FreeClip 1"));
+    assert_eq!(freeclip_model("HUAWEI FREECLIP 2"), Some("FreeClip 2"));
+    for name in [
+        "HUAWEI FreeClip 20",
+        "HUAWEI FreeClip 2 (L2HC)",
+        "My FreeClip",
+        "HUAWEI FreeBuds",
+    ] {
+        assert_eq!(freeclip_model(name), None);
+    }
+}
+
+pub fn freeclip() -> Result<FreeClip> {
     use windows_sys::Win32::Devices::Bluetooth::*;
     let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
         dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
@@ -535,11 +589,12 @@ pub fn freeclip_address() -> Result<u64> {
                 .position(|&c| c == 0)
                 .unwrap_or(info.szName.len());
             if info.fAuthenticated != 0
-                && String::from_utf16_lossy(&info.szName[..end])
-                    .trim()
-                    .eq_ignore_ascii_case("HUAWEI FreeClip 2")
+                && let Some(model) = freeclip_model(&String::from_utf16_lossy(&info.szName[..end]))
             {
-                peers.push(info.Address.Anonymous.ullLong);
+                peers.push(FreeClip {
+                    address: info.Address.Anonymous.ullLong,
+                    model,
+                });
             }
             if BluetoothFindNextDevice(find, &mut info) == 0 {
                 let code = GetLastError();
@@ -549,9 +604,12 @@ pub fn freeclip_address() -> Result<u64> {
             }
         }
     }
-    peers.sort_unstable();
+    peers.sort_unstable_by_key(|peer| peer.address);
     peers.dedup();
-    ensure!(peers.len() == 1, "请在 Windows 中配对一副 FreeClip 2");
+    ensure!(
+        peers.len() == 1,
+        "请在 Windows 中仅配对一副 FreeClip 或 FreeClip 2"
+    );
     Ok(peers[0])
 }
 

@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn qt_add(parent: Ptr, w: Ptr, stretch: i32, align: i32);
     fn qt_layout(parent: Ptr, child: Ptr, stretch: i32);
     fn qt_page(stack: Ptr, page: Ptr);
+    fn qt_menu_model(w: Ptr, model: *const c_char);
     fn qt_text(w: Ptr, s: *const c_char);
     fn qt_style(w: Ptr, s: *const c_char);
     fn qt_controls(
@@ -293,9 +294,7 @@ impl Volume {
     fn new(parent: Layout, show_value: bool) -> Self {
         let holder = parent.add(widget(0, "volume", "", 0), 0, 0);
         let row = holder.layout(false, 10, [5, 5, 16, 5]);
-        let label = if SHARED_USB {
-            "WinClip L2HC 音量"
-        } else if USER_MODE {
+        let label = if USER_MODE && !SHARED_USB {
             "L2HC 发送增益"
         } else {
             "L2HC 耳机音量"
@@ -360,6 +359,7 @@ impl TrayMenu {
         }
     }
     fn sync(&self, data: &Snapshot, status: &str, action: &str) {
+        unsafe { qt_menu_model(self.device.0, c(data.model).as_ptr()) }
         self.device
             .text(&status.replace("L2HC 已启用   ·   ", "L2HC · "));
         self.device
@@ -492,6 +492,7 @@ fn battery_gap_expires_and_never_crosses_peers() {
 
 struct Dashboard {
     menu: TrayMenu,
+    titles: [Widget; 2],
     main: Widget,
     quick: Widget,
     nav: Widget,
@@ -556,7 +557,7 @@ impl Dashboard {
         let hero = page.card("hero", 0);
         let row = hero.row();
         let left = row.nested(true, 7, 1);
-        left.label("FreeClip 2", "title");
+        let title = left.label("", "title");
         let info = left.nested(false, 7, 0);
         info.label("", "dot");
         let state = info.label("", "status");
@@ -628,7 +629,7 @@ impl Dashboard {
             let toggle = row.add(widget(9, "", "听力保护", PROTECTION), 0, 0);
             toggle.set("checked", HEARING_PROTECTION.load(SeqCst) as i32);
             row.space(0);
-            row.label("开启后，100% 音量对应耳机的 64 / 127 档", "muted");
+            row.label("开启后，系统音量的 100% 映射为耳机绝对音量的 50%", "muted");
             toggle
         });
         let (login, updates) = if USER_MODE {
@@ -681,7 +682,7 @@ impl Dashboard {
         let row = col.row();
         row.add(widget(15, "earbuds", "", 0), 0, 0);
         let device = row.nested(true, 2, 1);
-        device.label("FreeClip 2", "device");
+        let quick_title = device.label("", "device");
         let status = device.nested(false, 6, 0);
         status.label("", "dot");
         let quick_state = status.label("", "connection");
@@ -698,6 +699,7 @@ impl Dashboard {
         unsafe { qt_fixed_size(main.0, 780, 650) }
         let view = Self {
             menu: TrayMenu::new(),
+            titles: [title, quick_title],
             main,
             quick,
             nav,
@@ -828,6 +830,9 @@ impl Dashboard {
 
     fn render(&self, data: &Snapshot) {
         self.theme();
+        for title in self.titles {
+            title.text(data.model);
+        }
         self.action.set(data.action);
         let paused = paused();
         // A late click on Cancel must not start a fresh stream.
@@ -892,7 +897,7 @@ impl Dashboard {
             self.profile.text("听力保护已静音，等待耳机确认音量");
         } else if SHARED_USB && connection().calls == Calls::Windows {
             self.profile
-                .text("在通话应用中选择 FreeClip 2 耳机和麦克风");
+                .text(&format!("在通话应用中选择 {} 耳机和麦克风", data.model));
         } else if shared_idle {
             let state = connection();
             let failed = state.online == Some(true) && state.idle == Idle::Failed;
@@ -946,11 +951,13 @@ impl Dashboard {
                     self.output
                         .text(&format!("独立输出   {}", audio::output_name()));
                 } else if shared_idle {
-                    self.output.text("WinClip L2HC 暂停发送");
+                    self.output
+                        .text(&format!("{} 暂停发送", audio::output_name()));
                 } else {
                     self.output.text(compact_status);
                 }
-                self.device_note.text("连接和断开会同步到 Windows 蓝牙。开启或结束共享时，其他蓝牙设备会短暂断开。\n音乐输出请选择 WinClip L2HC。耳机通话时优先保障语音，音乐可能断续。");
+                self.device_note
+                    .text("通话时自动降低音乐码率，优先保障通话稳定。");
             } else {
                 self.output
                     .text(&format!("镜像来源   {}", audio::output_name()));
@@ -1037,9 +1044,11 @@ impl Dashboard {
         let streaming = STREAMING.load(SeqCst) && !paused;
         let volume = audio::volume().ok();
         let history = HISTORY.lock().unwrap().clone();
+        let model = connection().model();
         if USER_MODE {
             let (action, status) = usb_status();
             self.render(&Snapshot {
+                model,
                 status,
                 action,
                 volume,
@@ -1067,6 +1076,7 @@ impl Dashboard {
             });
         let installed = radio::device().is_ok();
         self.render(&Snapshot {
+            model,
             status: status(),
             action: audio::repair::action(installed, volume.is_some()),
             volume,
@@ -1263,6 +1273,7 @@ impl Sample {
 }
 #[derive(Clone)]
 struct Snapshot {
+    model: &'static str,
     now: Instant,
     status: String,
     action: Action,
@@ -1499,6 +1510,7 @@ fn render_dashboard() {
         })
         .collect();
     let mut model = Snapshot {
+        model: "FreeClip 2",
         now,
         action: Action::Toggle,
         history,
@@ -1564,6 +1576,17 @@ fn render_dashboard() {
             assert!(unsafe { qt_capture(menu, c(&file).as_ptr()) });
         };
         capture_menu("menu");
+        if USER_MODE {
+            d.render(&Snapshot {
+                model: "FreeClip 1",
+                ..model.clone()
+            });
+            capture_menu("menu-first-gen");
+            d.page(false);
+            let file = format!("../../build/rust-{theme}-first-gen.png");
+            assert!(unsafe { qt_capture(d.main.0, c(&file).as_ptr()) });
+            d.render(&model);
+        }
         assert_eq!(d.menu.device.get("height"), 56);
         assert!(unsafe { qt_test_glass(menu) });
         assert_eq!(d.menu.volume.bar.get("value"), 56);

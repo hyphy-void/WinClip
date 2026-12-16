@@ -86,7 +86,7 @@ public:
             QFont title("Segoe UI");
             title.setPixelSize(17); title.setWeight(QFont::DemiBold);
             p.setFont(title);
-            p.drawText(76,5,width()-118,23,Qt::AlignVCenter,"FreeClip 2");
+            p.drawText(76,5,width()-118,23,Qt::AlignVCenter,property("model").toString());
             auto caption=font();
             caption.setPixelSize(12);
             p.setFont(caption);

@@ -78,7 +78,7 @@ impl std::error::Error for WindowsDown {}
 struct MediaLost;
 impl std::fmt::Display for MediaLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FreeClip 2 媒体连接已断开")
+        f.write_str("FreeClip 媒体连接已断开")
     }
 }
 impl std::error::Error for MediaLost {}
@@ -192,6 +192,8 @@ pub struct Engine {
 
 impl Engine {
     fn start(mode: usize) -> Result<Self> {
+        let headset = radio::freeclip()?;
+        connection().headset = Some(headset);
         let mut cmd = command()?;
         if SHARED_USB {
             cmd.arg("--resident");
@@ -467,7 +469,16 @@ impl BluetoothFollow {
             return;
         }
         // Never hold the UI mutex across Bluetooth or Core Audio calls.
-        let sample = radio::freeclip_address().ok().and_then(|peer| {
+        // The resident bridge owns one peer until the adapter is released.
+        let headset = if resident {
+            connection().headset
+        } else {
+            let detected = radio::freeclip().ok();
+            connection().headset = detected;
+            detected
+        };
+        let sample = headset.and_then(|headset| {
+            let peer = headset.address;
             let online = radio::connected(peer)?;
             if online
                 && connection().online != Some(true)
@@ -498,6 +509,10 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
         return exercise(limit, cycles, idle, alternate);
     }
     let mut engine: Option<Engine> = None;
+    if !SHARED_USB {
+        let detected = radio::freeclip().ok();
+        connection().headset = detected;
+    }
     let mut follow = BluetoothFollow::default();
     let mut next_poll = Instant::now();
     while !STOP.load(SeqCst) {
@@ -605,7 +620,7 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
 #[ignore = "reads paired Windows FreeClip status only, without starting a worker"]
 fn check_windows_follow() -> Result<()> {
     let _com = audio::Com::new()?;
-    let peer = radio::freeclip_address()?;
+    let peer = radio::freeclip()?.address;
     let connected = radio::connected(peer);
     let mic = audio::calls::mic_in_use(peer)?;
     println!("Windows connected={connected:?}, microphone active={mic}");
