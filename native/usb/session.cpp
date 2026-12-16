@@ -346,7 +346,9 @@ int wmain(int argc, wchar_t **argv) try {
     }
     require(IsUserAnAdmin() != FALSE, "Administrator required", ERROR_ELEVATION_REQUIRED);
     const auto lock = exclusive();
-    if (command == L"install") {
+    if (command == L"preflight") {
+        Adapter(selectAdapter()).snapshot();
+    } else if (command == L"install") {
         configure(dir);
     } else if (command == L"remove") {
         if (protectedPath(dir / backup, false, true) || protectedPath(dir / result, false, true))

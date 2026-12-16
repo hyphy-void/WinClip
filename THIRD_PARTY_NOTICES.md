@@ -18,7 +18,7 @@
 
 安装目录中的 `usb-notices` 收录冻结包的 Python 许可文本、BlueCaster 独立助手的 Rust 依赖许可、原生文件 SHA-256 清单和 `Review.md`。清单按本次构建生成，未完成的人工核对和对应源码交付事项见该文件。
 
-蓝牙共享实验版另外调用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。其程序和虚拟总线驱动不随 WinClip 打包。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
+蓝牙共享版使用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。客户端和虚拟总线驱动不随 WinClip 打包。缺少时，安装器会从上游下载并验证原版安装程序，USBip 可以独立卸载。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
 
 ## 旧版及开发工具
 

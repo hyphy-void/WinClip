@@ -6,8 +6,8 @@
 
 用 `-SharedUsb` 构建。设备要求与下文镜像版相同。Windows 通过单独安装的 [usbip-win2 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) 客户端加载通用虚拟 USB 总线驱动。WinClip 自己的蓝牙和音频逻辑都在用户态，安装包不携带该第三方驱动。以下步骤仅适用于本地实验，两个 USB 设备使用 pid.codes 的测试 ID [1209:0001](https://pid.codes/1209/0001/) 和 [1209:0002](https://pid.codes/1209/0002/)。公开分发前须换成已分配的 ID，参见[编号申请和候选版构建](../../docs/usb-id-request/README.md)。
 
-1. 安装 USBip x64 客户端到默认目录，按安装程序的提示重启。无需配置远程服务器或开放网络端口。安装时需要管理员确认。
-2. 运行 `native\rust\build.ps1 -SharedUsb`，缓存齐全时可加 `-Offline`。新装使用 `build\WinClip-Shared-Setup.exe`，它与下文的镜像版共用安装位置和同一个按需任务。若已有镜像版，可直接运行 `build\shared-usb\WinClip.exe` 复用其任务，或先卸载镜像版再安装共享版。共享版没有便携提权回退路径。
+1. 按下文[从源码构建](#从源码构建)准备开发环境，运行 `.\setup.cmd`，成功后运行 `.\native\rust\build.ps1 -SharedUsb`。缓存齐全时第二条可加 `-Offline`。安装前请退出 WinClip，卸载已有的镜像版或共享版。
+2. 以管理员权限运行 **`build\WinClip-Shared-Setup.exe`**。安装器会检查适配器和 USBip。若未安装，将从 GitHub 联网下载官方 x64 安装程序，校验 SHA-256 和 Windows 数字签名，再安装客户端、虚拟 USB 驱动和运行库。请在首次安装 USBip 后手动重启（返回码 3010）。已安装的兼容版本会直接复用。若版本不匹配、目录非默认或组件不完整，安装会停止并保留已有 USBip。无需配置远程服务器或开放网络端口。
 3. 暂停播放，备好非蓝牙输入设备。**始终跟随 Windows 蓝牙连接**。打开 WinClip 时 FreeClip 2 已连接，或之后在 Windows 中连上耳机，都会自动启动 L2HC，无需二次确认。若检测到这副耳机的麦克风正在使用，自动启动会等到占用结束。开启共享时同一适配器上的其他设备会短暂断开，Windows 随后可重连。共享期间可直接在 Windows 蓝牙页连接或断开 FreeClip 2。Windows 可能显示「已连接麦克风」，表示免提服务已连接，音乐从 WinClip L2HC 声卡输出。
 4. 首次接管后检查 Windows 默认播放设备，播放前先调低 **WinClip L2HC** 的音量。WinClip 滑块和静音按钮与这个播放设备的 Windows 音量、静音双向同步。若希望其他应用继续走 Bose，请将默认输出设为 Bose，在 Windows 音量合成器中单独给音乐应用选择 **WinClip L2HC**。此时系统快捷音量键控制 Bose，可在 WinClip 或 Windows 声音设置中单独调整 WinClip L2HC。WinClip 不修改默认输出。
 5. 在 Windows 或 WinClip 点击「断开」都会断开这副耳机并停止 L2HC。共享控制器和声卡仍保留，指向 WinClip 的应用暂时静音。WinClip 会等到 Windows 再次连上耳机，或用户在 WinClip 点「连接」请求 Windows 重连。两种方式均复用当前共享控制器。关闭窗口后托盘继续运行。
