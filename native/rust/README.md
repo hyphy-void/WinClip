@@ -1,5 +1,7 @@
 # WinClip · Rust 原生桌面版
 
+本文介绍默认的双驱动构建。使用 `build.ps1 -UserMode` 可构建不依赖自研内核驱动的桌面版，其硬件限制、安装授权和恢复步骤见[用户态版说明](../usb/README.md)。
+
 Windows 上的 L2HC 协议补丁，由第三方独立开发。
 
 Windows 11 x64，目标设备为 FreeClip 2。使用已有的 L2hcBth、L2hcAudio 开发驱动和 C++ 安装助手。Rust 程序静态链接 C 编码器，Rust 负责界面布局、交互、采集、编码调用和蓝牙会话，通过 qt.cpp 调用 Qt 6.10.2 Widgets 并绘制耳机与曲线。运行需要随包的 Qt 库和 MSVC 运行库。Python 仅供旧版、驱动构建流程及对照测试使用。

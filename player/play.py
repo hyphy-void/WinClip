@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import struct
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import mt6639
@@ -127,6 +128,10 @@ async def negotiate(conn):
     await conn.authenticate()
     await conn.encrypt()
     print("Authenticated and encrypted")
+    return await negotiate_media(conn)
+
+
+async def negotiate_media(conn):
     send_echo(conn, 1, 1, tlv(1, SERVICES))
     await asyncio.sleep(0.08)
     send_echo(conn, 5, 1, tlv(9, PROFILE))
@@ -229,29 +234,85 @@ class AdaptiveBitrate:
         return self.rate
 
 
-async def stream_audio(conn, proto, ep, info, args):
-    from contextlib import closing
-
-    from audio import Encoder, frames
-
-    rate_mask = 4 if args.rate == 48000 else 16
+def media_source(proto, info, rate):
+    rate_mask = 4 if rate == 48000 else 16
     if len(info) < 10 or info[6] != 2 or not info[7] & rate_mask or not info[8] & 1:
         raise RuntimeError("Requested format not offered")
     chosen = V2 + bytes([2, rate_mask, 1, info[9]]) + info[10:]
     caps = avdtp.MediaCodecCapabilities(
         avdtp.MediaType.AUDIO, a2dp.CodecType.NON_A2DP, chosen
     )
-    source = proto.add_source(caps, None)
-    with closing(Encoder(args.rate, args.bitrate)) as encoder:
-        stream = await proto.create_stream(source, ep)
-        print("SET_CONFIGURATION accepted", chosen.hex())
-        await stream.open()
+    return proto.add_source(caps, None), chosen
+
+
+class MediaSession:
+    """A suspended AVDTP stream stays OPEN on the original signaling link."""
+
+    def __init__(self, proto, ep, info):
+        self.proto = proto
+        self.ep = ep
+        self.info = info
+        self.sources = {}
+        self.stream = None
+        self.rate = None
+
+    async def start(self, rate):
+        async with asyncio.timeout(20):
+            if self.stream and self.rate != rate:
+                await self.close()
+            if not self.stream:
+                # Bumble retains each source and indexes its stream by local
+                # SEID. Reuse the IDLE stream after CLOSE instead of allocating
+                # another SEID on every change of sample rate.
+                if rate not in self.sources:
+                    self.sources[rate] = media_source(self.proto, self.info, rate)
+                source, chosen = self.sources[rate]
+                self.stream = await self.proto.create_stream(source, self.ep)
+                print("SET_CONFIGURATION accepted", chosen.hex())
+                await self.stream.open()
+                self.rate = rate
+                channel = self.stream.rtp_channel
+                print("OPEN accepted MTU", channel.peer_mtu)
+                if channel.peer_mtu < 14:
+                    raise RuntimeError("Insufficient MTU")
+            await self.stream.start()
+            print("START accepted")
+            return self.stream
+
+    async def suspend(self):
+        async with asyncio.timeout(5):
+            await self.stream.stop()
+            print("SUSPEND accepted")
+
+    async def close(self):
+        if self.stream:
+            async with asyncio.timeout(5):
+                await self.stream.close()
+                self.stream = None
+                print("CLOSE accepted")
+
+
+@asynccontextmanager
+async def media_stream(proto, ep, info, rate):
+    media = MediaSession(proto, ep, info)
+    stream = await media.start(rate)
+    yield stream
+    async with asyncio.timeout(5):
+        await media.suspend()
+        await media.close()
+
+
+async def stream_audio(conn, proto, ep, info, args):
+    from contextlib import AsyncExitStack, closing
+
+    from audio import Encoder, frames
+
+    async with AsyncExitStack() as stack:
+        encoder = stack.enter_context(closing(Encoder(args.rate, args.bitrate)))
+        stream = await stack.enter_async_context(
+            media_stream(proto, ep, info, args.rate)
+        )
         channel = stream.rtp_channel
-        print("OPEN accepted MTU", channel.peer_mtu)
-        if channel.peer_mtu < 14:
-            raise RuntimeError("Insufficient MTU")
-        await stream.start()
-        print("START accepted")
         loop = asyncio.get_running_loop()
         print(
             f"PCM {args.rate} Hz 24 bit stereo, {args.bitrate} kbps, {encoder.frame_bytes} bytes/frame"
@@ -393,12 +454,24 @@ async def stream_audio(conn, proto, ep, info, args):
                 )
             ),
         )
-        await stream.stop()
-        await stream.close()
-        print("SUSPEND/CLOSE accepted")
 
 
-async def run(args):
+async def connect_headset(dev, address):
+    # Bumble's timeout starts a page cancellation, which in turn waits for
+    # a controller event. Keep that second wait bounded on desktop shutdown.
+    async with asyncio.timeout(16):
+        return await dev.connect(
+            address, transport=core.PhysicalTransport.BR_EDR, timeout=12
+        )
+
+
+async def disconnect_headset(conn):
+    if conn and conn.device.connections.get(conn.handle) is conn:
+        await asyncio.wait_for(conn.disconnect(), 4)
+
+
+@asynccontextmanager
+async def connection(address, sync=False, *, shared=False):
     config = device.DeviceConfiguration(
         name="L2HC Windows",
         class_of_device=0x20010C,
@@ -416,16 +489,14 @@ async def run(args):
         dev.keystore = Bonds(str(dev.public_address))
         print("Controller ready")
         try:
-            conn = await dev.connect(
-                args.address, transport=core.PhysicalTransport.BR_EDR, timeout=12
-            )
+            conn = await connect_headset(dev, address)
             print("ACL connected")
             try:
                 result = await asyncio.wait_for(negotiate(conn), 25)
-                if args.sync:
+                if sync:
                     path = HOME / "restore.json"
                     record = json.loads(path.read_bytes())
-                    if record["peer"] != args.address:
+                    if record["peer"] != address:
                         raise ValueError("unexpected sync target")
                     record.update(
                         sync=True, radio=str(dev.public_address).removesuffix("/P")
@@ -434,13 +505,25 @@ async def run(args):
                     temp.write_text(json.dumps(record), encoding="utf8")
                     temp.replace(path)
                 print("L2HC offer confirmed", result[2].hex())
-                if args.source != "probe":
-                    await stream_audio(conn, *result, args)
+                if shared:
+                    from shared_radio import share
+
+                    async with share(usb, conn):
+                        yield conn, *result
+                else:
+                    yield conn, *result
             finally:
-                if conn.handle in dev.connections:
-                    await asyncio.wait_for(conn.disconnect(), 4)
+                await disconnect_headset(conn)
         finally:
-            await dev.power_off()
+            # Bumble flush waits on the command semaphore, even if a vanished
+            # controller can no longer complete the pending HCI command.
+            await asyncio.wait_for(dev.power_off(), 5)
+
+
+async def run(args):
+    async with connection(args.address, args.sync) as link:
+        if args.source != "probe":
+            await stream_audio(*link, args)
 
 
 def options(argv=None):

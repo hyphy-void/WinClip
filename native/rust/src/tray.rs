@@ -242,6 +242,7 @@ fn clear_settings(dir: &std::path::Path) -> Result<()> {
         "disable-updates",
         "rust-mode",
         "rust-theme",
+        "rust-hearing-protection",
         "rust.log",
         "rust.old",
         "tray.log",
@@ -283,6 +284,7 @@ fn purge_preserves_backups_pairing_and_unrelated_files() -> Result<()> {
         "rust.log",
         "rust.old",
         "rust-theme",
+        "rust-hearing-protection",
         "winclip-hidden-output",
         "preferences.json",
     ];
@@ -480,7 +482,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     unsafe {
         match msg {
             WM_CLOSE => dashboard::quit(),
-            WM_TIMER if wp == 2 => update::check(false),
+            WM_TIMER if wp == 2 && !USER_MODE => update::check(false),
             WM_TIMER | REFRESH => {
                 dashboard::tick();
                 let text = wide(&format!(
@@ -634,17 +636,25 @@ pub fn run(args: &[String]) -> Result<()> {
         {
             THEME.store(t, SeqCst)
         }
-        let drivers = DriverSession::start().inspect_err(|e| {
-            if !background {
-                warning(&format!("{e:#}"));
-            }
-        })?;
-        {
+        if SHARED_USB {
+            // Only an explicit opt-out can remove the limit.
+            let setting = std::fs::read_to_string(home().join("rust-hearing-protection"));
+            HEARING_PROTECTION.store(setting.as_deref().ok() != Some("off"), SeqCst);
+        }
+        let drivers = if USER_MODE {
+            None
+        } else {
+            let drivers = DriverSession::start().inspect_err(|e| {
+                if !background {
+                    warning(&format!("{e:#}"));
+                }
+            })?;
             let _com = audio::Com::new()?;
             if let Err(e) = audio::session_output(true) {
                 write_log(&format!("Enable audio output: {e:#}"));
             }
-        }
+            Some(drivers)
+        };
         *connection() = Connection::new();
         dashboard::init();
         let inst = GetModuleHandleW(null());
@@ -674,18 +684,22 @@ pub fn run(args: &[String]) -> Result<()> {
         ensure!(!hwnd.is_null() && icon(hwnd, NIM_ADD), "tray icon");
         TRAY.store(hwnd, SeqCst);
         SetTimer(hwnd, 1, 500, None);
-        SetTimer(hwnd, 2, 3600000, None);
-        update::check(false);
-        let bluetooth = thread::spawn(radio::monitor);
+        if !USER_MODE {
+            SetTimer(hwnd, 2, 3600000, None);
+            update::check(false);
+        }
+        let bluetooth = drivers.as_ref().map(|_| thread::spawn(radio::monitor));
         let worker = thread::spawn(|| {
             if let Err(e) = watch(0) {
                 log(&format!("播放失败 {e}"))
             }
         });
-        let recovery = thread::spawn(|| {
-            if let Err(e) = audio::recovery::monitor() {
-                write_log(&format!("Loopback mute monitor unavailable: {e:#}"));
-            }
+        let recovery = drivers.as_ref().map(|_| {
+            thread::spawn(|| {
+                if let Err(e) = audio::recovery::monitor() {
+                    write_log(&format!("Loopback mute monitor unavailable: {e:#}"));
+                }
+            })
         });
         if !background {
             dashboard::show(false);
@@ -698,8 +712,14 @@ pub fn run(args: &[String]) -> Result<()> {
         KillTimer(hwnd, 2);
         icon(hwnd, NIM_DELETE);
         worker.join().unwrap();
-        let _ = bluetooth.join();
-        let _ = recovery.join();
+        for monitor in bluetooth.into_iter().chain(recovery) {
+            let _ = monitor.join();
+        }
+        let Some(drivers) = drivers else {
+            DestroyWindow(hwnd);
+            dashboard::shutdown();
+            return Ok(());
+        };
         // Qt owns the main thread's COM apartment by this point.
         if let Ok(Err(e)) = thread::spawn(|| {
             let _com = audio::Com::new()?;

@@ -8,10 +8,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
+import usb_session
+import win32api
 import win32event
 import win32process
+import winerror
 from bonds import HOME, sync_record
 from win32com.shell import shell, shellcon
 
@@ -19,12 +23,31 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 DRIVER = BUILD / "bluecaster/target/release/bluecaster-driver.exe"
 PROBE = BUILD / "msvc/Release/l2hc-probe.exe"
+if getattr(sys, "frozen", False):
+    DRIVER = Path(sys.executable).with_name("bluecaster-driver.exe")
+    PROBE = Path(sys.executable).with_name("l2hc-probe.exe")
 RECOVERY = HOME / "restore.json"
 TARGET = "USB\\VID_0489&PID_E110&MI_00\\"
 
 
+@contextmanager
+def exclusive():
+    # Guard both the adapter and the recovery file across CLI and desktop.
+    lock = win32event.CreateMutex(None, False, r"Global\WinClip.WinUSB")
+    try:
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            raise RuntimeError("WinUSB session already running")
+        yield
+    finally:
+        lock.Close()
+
+
 def read(*args):
-    return json.loads(subprocess.check_output([DRIVER, *args]))
+    return json.loads(
+        subprocess.check_output(
+            [DRIVER, *args], creationflags=subprocess.CREATE_NO_WINDOW
+        )
+    )
 
 
 def admin(*args):
@@ -58,9 +81,9 @@ def target():
 
 
 def paired():
-    output = subprocess.check_output([PROBE, "--list"]).decode(
-        "ascii", errors="replace"
-    )
+    output = subprocess.check_output(
+        [PROBE, "--list"], creationflags=subprocess.CREATE_NO_WINDOW
+    ).decode("ascii", errors="replace")
     peers = re.findall(
         r"(?im)^([0-9a-f]{12})\s+(?:remembered|connected)\s+HUAWEI FreeClip 2\s*$",
         output,
@@ -71,6 +94,13 @@ def paired():
 
 
 def restore():
+    if usb_session.installed():
+        with usb_session.session(restore_only=True):
+            pass
+        if not RECOVERY.exists():
+            return
+        verify_restored(json.loads(RECOVERY.read_bytes()))
+        return
     if not RECOVERY.exists():
         print("No pending restore.")
         return
@@ -98,11 +128,19 @@ def restore():
             code = admin(*args)
             if code:
                 raise RuntimeError(f"Restore helper returned {code}")
+    verify_restored(record)
+
+
+def verify_restored(record):
+    instance = record["instance_id"]
     for _ in range(20):
         state = read("state", instance)["state"]
-        if (state.get("driver") or {}).get("inf_name") == record["previous"][
-            "inf_name"
-        ] and state["status"]["started"]:
+        driver = state.get("driver") or {}
+        if (
+            driver.get("inf_name") == record["previous"]["inf_name"]
+            and driver.get("service") == "BTHUSB"
+            and state["status"]["started"]
+        ):
             break
         time.sleep(0.5)
     else:
@@ -111,7 +149,10 @@ def restore():
     print("Restored:", state["driver"]["description"], state["driver"]["inf_name"])
     for _ in range(12):
         devices = subprocess.run(
-            [PROBE, "--list"], capture_output=True, check=False
+            [PROBE, "--list"],
+            capture_output=True,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         ).stdout
         if record["peer"].replace(":", "").encode() + b"  connected" in devices:
             print("FreeClip 2 reconnected to Windows.")
@@ -120,41 +161,68 @@ def restore():
     print("Windows Bluetooth restored. FreeClip 2 not yet connected.")
 
 
-def run(opts, extra):
-    if opts.restore:
-        restore()
-        return 0
+def preflight():
     if RECOVERY.exists():
-        raise RuntimeError("Previous session needs recovery. Run L2HC.cmd --restore")
-    from play import options
-
-    options(["00:00:00:00:00:00", *extra])
-    if not (BUILD / "dll/Release/l2hc_native.dll").is_file():
-        raise RuntimeError("Run setup.cmd before starting")
+        raise RuntimeError("Previous session needs recovery. Run with --restore")
     peer = paired()
     instance = target()
+    if usb_session.installed():
+        usb_session.invoke("check")
     before = read("state", instance)["state"]
     if before["driver"]["service"] != "BTHUSB" or not before["status"]["started"]:
         raise RuntimeError("OEM Bluetooth driver not active")
-    HOME.mkdir(parents=True, exist_ok=True)
-    done = HOME / "stop"
-    done.unlink(missing_ok=True)
-    record = {
+    return {
         "instance_id": instance,
         "previous": before["driver"],
         "peer": peer,
         "sync": False,
     }
-    # Store recovery information before changing the driver, even for a power loss.
-    with RECOVERY.open("x", encoding="utf8") as f:
-        json.dump(record, f)
+
+
+@contextmanager
+def portable_session(instance):
     try:
-        print("Switching the MediaTek Bluetooth function to WinUSB...")
         if admin("assign", instance):
             raise RuntimeError("Could not assign WinUSB")
-        if read("state", instance)["state"]["kind"] != "winusb":
-            raise RuntimeError("WinUSB is not active")
-        time.sleep(1)
+        yield
+    finally:
+        restore()
+
+
+@contextmanager
+def winusb():
+    """Caller holds exclusive() through the final OEM driver verification."""
+    record = preflight()
+    instance = record["instance_id"]
+    HOME.mkdir(parents=True, exist_ok=True)
+    installed = usb_session.installed()
+    with RECOVERY.open("x", encoding="utf8") as f:
+        json.dump(record, f)
+    print("Switching the MediaTek Bluetooth function to WinUSB...")
+    try:
+        with usb_session.session() if installed else portable_session(instance):
+            if read("state", instance)["state"]["kind"] != "winusb":
+                raise RuntimeError("WinUSB is not active")
+            time.sleep(1)
+            yield record["peer"]
+    finally:
+        if installed:
+            verify_restored(record)
+
+
+@exclusive()
+def run(opts, extra):
+    if opts.restore:
+        restore()
+        return 0
+    from play import options
+
+    options(["00:00:00:00:00:00", *extra])
+    if not (BUILD / "dll/Release/l2hc_native.dll").is_file():
+        raise RuntimeError("Run setup.cmd before starting")
+    done = HOME / "stop"
+    done.unlink(missing_ok=True)
+    with winusb() as peer:
         cmd = [
             sys.executable,
             "-u",
@@ -188,8 +256,6 @@ def run(opts, extra):
                     proc.terminate()
                     proc.wait()
         return proc.returncode
-    finally:
-        restore()
 
 
 if __name__ == "__main__":

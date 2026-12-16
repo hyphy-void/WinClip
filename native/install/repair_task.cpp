@@ -21,11 +21,21 @@ constexpr wchar_t arguments[] = LR"(/restart-device /deviceid "ROOT\L2hcAudio" /
 struct Action {
     wstring directory;
     bool session;
+    bool usb;
+    const wchar_t *taskName() const {
+        if (usb) return L"WinClip-UsbSession-v1";
+        return session ? L"WinClip-DriverSession-v1" : name;
+    }
     wstring executable() const {
+        if (usb) return directory + L"\\winclip-usb.exe";
         return directory + (session ? L"\\l2hc-install.exe" : L"\\pnputil.exe");
     }
-    const wchar_t *args() const { return session ? L"driver-session" : arguments; }
+    const wchar_t *args() const {
+        if (usb) return L"session";
+        return session ? L"driver-session" : arguments;
+    }
     const wchar_t *label() const {
+        if (usb) return L"WinClip: temporarily assign WinUSB to the configured Bluetooth adapter.";
         return session ? L"WinClip: switch the configured headset while the player runs." : description;
     }
 };
@@ -102,6 +112,16 @@ ComPtr<ITaskDefinition> definition(ITaskService *service, const wstring &user,
 // Recognize both the original manually registered task and the packaged one.
 // Never run, replace or delete an unrelated task with a colliding name.
 bool matches(ITaskDefinition *task, const Action &spec) {
+    if (spec.usb) {
+        ComPtr<IPrincipal> principal;
+        check(task->get_Principal(&principal));
+        TASK_LOGON_TYPE logon;
+        TASK_RUNLEVEL_TYPE level;
+        check(principal->get_LogonType(&logon));
+        check(principal->get_RunLevel(&level));
+        if (logon != TASK_LOGON_S4U || level != TASK_RUNLEVEL_HIGHEST)
+            return false;
+    }
     ComPtr<IRegistrationInfo> info;
     check(task->get_RegistrationInfo(&info));
     _bstr_t label;
@@ -134,7 +154,9 @@ bool matches(ITaskDefinition *task, const Action &spec) {
 }
 } // namespace
 
-HRESULT repairTask(RepairTask operation, const wchar_t *sessionDirectory) try {
+HRESULT repairTask(RepairTask operation, const wchar_t *sessionDirectory, bool usbSession) try {
+    if (usbSession && !sessionDirectory)
+        return E_INVALIDARG;
     Apartment apartment;
     ComPtr<ITaskService> service;
     check(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
@@ -147,8 +169,8 @@ HRESULT repairTask(RepairTask operation, const wchar_t *sessionDirectory) try {
     const auto size = GetSystemDirectoryW(path, ARRAYSIZE(path));
     if (!size || size >= ARRAYSIZE(path))
         return E_FAIL;
-    const Action spec{sessionDirectory ? sessionDirectory : path, sessionDirectory != nullptr};
-    const _bstr_t taskName(spec.session ? L"WinClip-DriverSession-v1" : name);
+    const Action spec{sessionDirectory ? sessionDirectory : path, sessionDirectory != nullptr, usbSession};
+    const _bstr_t taskName(spec.taskName());
     ComPtr<IRegisteredTask> existing;
     if (operation != RepairTask::Validate) {
         const HRESULT hr = root->GetTask(taskName, &existing);

@@ -132,6 +132,8 @@ pub struct Bitrate {
     hold: u32,
     stable: u32,
     dropped: bool,
+    shared_fallback: bool,
+    voice_recovery: Option<u32>,
 }
 impl Bitrate {
     pub fn new(mode: usize) -> Self {
@@ -141,21 +143,75 @@ impl Bitrate {
         }
     }
     pub fn rate(&self) -> i16 {
+        if self.voice_recovery.is_some() {
+            return 320;
+        }
         match self.mode {
+            0 if self.shared_fallback => 320,
             0 | 960 if self.high => 960,
             0 | 960 | 640 => 640,
             _ => 320,
         }
     }
+    // The headset's synchronous voice channel reserves airtime before any
+    // queue pressure is visible. Hold music low across short HFP restarts.
+    pub fn prioritize_voice(&mut self, voice: bool) {
+        if crate::SHARED_USB && voice {
+            self.voice_recovery = Some(0);
+        }
+    }
     pub fn observe(&mut self, q: usize, disrupted: bool) {
+        if let Some(clean) = &mut self.voice_recovery {
+            *clean = if q <= 5 && !disrupted { *clean + 1 } else { 0 };
+            if *clean >= 100 {
+                *self = Self {
+                    mode: self.mode,
+                    high: self.mode == 960,
+                    // The same ACL is still up. Repeating the cold-start
+                    // guard here turned a short post-call burst into a
+                    // ten-second 640 kbps hold on a healthy connection.
+                    startup: if self.mode == 960 { NORMAL_START } else { 0 },
+                    ..Self::default()
+                };
+            }
+            return;
+        }
         if !matches!(self.mode, 0 | 960) {
             return;
         }
         let guarding = self.startup < NORMAL_START;
         self.startup = (self.startup + 1).min(NORMAL_START);
+        if crate::SHARED_USB && self.mode == 0 && !self.high {
+            // A second Windows A2DP stream can exhaust the airtime even at
+            // 640. Avoid oscillation by requiring five clean seconds at 320.
+            if self.shared_fallback {
+                self.clean = if q <= 5 && !disrupted {
+                    self.clean + 1
+                } else {
+                    0
+                };
+                if self.clean >= 500 {
+                    self.shared_fallback = false;
+                    self.clean = 0;
+                    self.low = 0;
+                }
+                return;
+            }
+            self.busy = if q >= 12 { self.busy + 1 } else { 0 };
+            if q >= 20 || self.busy >= 10 {
+                self.shared_fallback = true;
+                self.dropped = true;
+                self.hold = self.hold.max(1500);
+                self.busy = 0;
+                self.clean = 0;
+                return;
+            }
+        }
         if self.high {
-            if self.mode == 960 && !guarding {
-                return; // fixed mode has completed its startup trial
+            if self.mode == 960 && !guarding && !(crate::SHARED_USB && q >= 32) {
+                // Shared airtime can collapse mid-stream. At 32 pending,
+                // use one RTP packet per frame until two clean seconds.
+                return;
             }
             self.stable = self.stable.saturating_add(1);
             if self.stable >= 4500 {
@@ -212,7 +268,7 @@ pub fn packets(frame: &[u8], mtu: usize, seq: &mut u16, ts: u32) -> Result<Vec<V
         .enumerate()
         .map(|(i, data)| {
             let mut v = Vec::with_capacity(data.len() + 14);
-            v.extend([1, 128, 96]); // KMDF media slot, then RTP
+            v.extend([128, 96]);
             v.extend(seq.to_be_bytes());
             *seq = seq.wrapping_add(1);
             v.extend(ts.to_be_bytes());
@@ -231,9 +287,9 @@ fn all_desktop_formats() {
         assert_eq!(data.len(), kbps as usize * 10 / 8);
         let mut seq = u16::MAX;
         let p = packets(data, 895, &mut seq, u32::MAX).unwrap();
-        assert_eq!(p[0][3..5], [255, 255]);
+        assert_eq!(p[0][..4], [128, 96, 255, 255]);
         assert_eq!(seq, p.len() as u16 - 1);
-        assert!(p.iter().all(|v| v[5..9] == [255; 4] && v.len() <= 896));
+        assert!(p.iter().all(|v| v[4..8] == [255; 4] && v.len() <= 895));
     }
 }
 #[test]
@@ -300,6 +356,60 @@ fn fixed_960_protects_early_start_then_locks() {
     assert_eq!(b.rate(), 960);
 }
 #[test]
+#[cfg(feature = "shared-usb")]
+fn shared_960_recovers_from_sustained_backlog_after_warmup() {
+    let mut fixed = Bitrate::new(960);
+    for _ in 0..1200 {
+        fixed.observe(1, false);
+    }
+    assert_eq!(fixed.rate(), 960);
+    fixed.observe(36, false);
+    assert_eq!(fixed.rate(), 640);
+    for _ in 0..199 {
+        fixed.observe(1, false);
+    }
+    assert_eq!(fixed.rate(), 640);
+    fixed.observe(1, false);
+    assert_eq!(fixed.rate(), 960);
+}
+#[test]
+#[cfg(feature = "shared-usb")]
+fn headset_voice_takes_priority_until_the_queue_recovers() {
+    for (mode, restored) in [(960, 960), (640, 640), (320, 320), (48, 320), (0, 640)] {
+        let mut b = Bitrate::new(mode);
+        for _ in 0..1200 {
+            b.observe(1, false);
+        }
+        for _ in 0..500 {
+            b.prioritize_voice(true);
+            assert_eq!(b.rate(), 320);
+            b.observe(1, false);
+        }
+        for _ in 0..200 {
+            b.prioritize_voice(false);
+            b.observe(8, false);
+            assert_eq!(b.rate(), 320);
+        }
+        for _ in 0..99 {
+            b.observe(1, false);
+            assert_eq!(b.rate(), 320);
+        }
+        b.observe(1, true);
+        for _ in 0..100 {
+            b.observe(1, false);
+        }
+        assert_eq!(b.rate(), restored);
+        if mode == 960 {
+            for _ in 0..5 {
+                b.observe(12, false);
+            }
+            assert_eq!(b.rate(), 960);
+            b.observe(32, false);
+            assert_eq!(b.rate(), 640);
+        }
+    }
+}
+#[test]
 fn lower_modes_do_not_ramp() {
     for (mode, rate) in [(48, 320), (320, 320), (640, 640)] {
         let mut a = Bitrate::new(mode);
@@ -308,6 +418,31 @@ fn lower_modes_do_not_ramp() {
             a.observe(1, false);
         }
     }
+}
+#[test]
+fn shared_link_can_back_off_below_640_without_changing_fixed_modes() {
+    let mut auto = Bitrate::new(0);
+    auto.observe(20, false);
+    assert_eq!(auto.rate(), if crate::SHARED_USB { 320 } else { 640 });
+    if crate::SHARED_USB {
+        for _ in 0..499 {
+            auto.observe(1, false);
+        }
+        auto.observe(6, false);
+        for _ in 0..499 {
+            auto.observe(1, false);
+        }
+        assert_eq!(auto.rate(), 320);
+        auto.observe(1, false);
+        assert_eq!(auto.rate(), 640);
+        for _ in 0..10 {
+            auto.observe(12, false);
+        }
+        assert_eq!(auto.rate(), 320);
+    }
+    let mut fixed = Bitrate::new(640);
+    fixed.observe(44, false);
+    assert_eq!(fixed.rate(), 640);
 }
 #[test]
 fn switches() {
@@ -342,14 +477,14 @@ fn frame() {
         let f = e.encode(&[1; 5760], b).unwrap();
         let p = packets(f, 895, &mut seq, 960).unwrap();
         assert_eq!(p.len(), if b == 960 { 2 } else { 1 });
-        assert_eq!(p[0][13], 1);
+        assert_eq!(p[0][12], 1);
         if b == 960 {
-            assert_eq!(p[1].len(), 614);
-            assert_eq!(p[1][13], 0)
+            assert_eq!(p[1].len(), 613);
+            assert_eq!(p[1][12], 0)
         }
         assert_eq!(
             p.iter()
-                .flat_map(|v| v[14..].iter().copied())
+                .flat_map(|v| v[13..].iter().copied())
                 .collect::<Vec<_>>(),
             f
         )

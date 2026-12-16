@@ -52,6 +52,23 @@ jobs:
           & "$wdk/bin/10.0.26100.0/x64/apivalidator.exe" '-DriverPackagePath:build/native/bth/package;build/audio/package' "-SupportedApiXmlFiles:$wdk/build/10.0.26100.0/universalDDIs/x64/UniversalDDIs.xml"
       - name: Test Rust, C++ and package WinClip
         run: ./native/rust/build.ps1
+      - name: Test shared Bluetooth without attaching devices
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & tests/usb-ids.ps1
+          cmake -S native/usb -B build/usb-session -A x64
+          cmake --build build/usb-session --config Release
+          ctest --test-dir build/usb-session -C Release --output-on-failure
+          python -m pip install bumble==0.0.236 libusb1==3.4.0 pywin32==312 numpy==2.5.5
+          python -m unittest discover -s tests -p 'test_usb*.py'
+          python tests/test_shared_radio.py
+          python tests/test_shared_resident.py
+          $qt = "$PWD\build\qt\6.10.2\msvc2022_64"
+          $env:Path = "$qt\bin;$env:Path"
+          $env:QT_PLUGIN_PATH = "$qt\plugins"
+          $sdk = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          $env:L2HC_RC = (Get-Item "$sdk\bin\10.0.26100.0\x64\rc.exe").FullName
+          cargo test --manifest-path native/rust/Cargo.toml --locked --release --features shared-usb
       - name: Verify a fresh installation and generate checksums
         run: |
           & tests/install.ps1 -Installer build/rust/WinClip-Setup.exe
@@ -66,6 +83,44 @@ jobs:
           path: dist/
           if-no-files-found: error
           compression-level: 0
+
+  shared-rolling:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'hyphy-void/WinClip'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: shared-rolling
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refresh source-only prerelease after Windows checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO"
+          tag=shared-rolling
+          main=$(gh api "$api/commits/main" --jq .sha)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then exit 0; fi
+          notes="$RUNNER_TEMP/shared-rolling.md"
+          cp docs/shared-rolling.md "$notes"
+          printf '\n[本次提交](https://github.com/%s/commit/%s) · [Windows 检查](https://github.com/%s/actions/runs/%s)\n' "$GH_REPO" "$GITHUB_SHA" "$GH_REPO" "$GITHUB_RUN_ID" >> "$notes"
+          # Never upload private test PID builds or move an unrelated release.
+          current=$(gh api "$api/git/matching-refs/tags/$tag" --jq '.[] | select(.ref == "refs/tags/shared-rolling") | .object.sha')
+          if [[ -z "$current" ]]; then
+            gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "WinClip 蓝牙共享版 · 滚动测试" --notes-file "$notes"
+          else
+            ready=$(gh api "$api/releases/tags/$tag" --jq '.prerelease and (.draft | not) and (.assets | length == 0)')
+            [[ "$ready" == true ]]
+            if [[ "$current" != "$GITHUB_SHA" ]]; then
+              gh api -X PATCH "$api/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=false
+            fi
+            gh release edit "$tag" --prerelease --latest=false --notes-file "$notes"
+          fi
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'

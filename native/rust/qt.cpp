@@ -168,9 +168,11 @@ public:
         QColor blue(dark?"#62d6ff":"#006aff"),amber(dark?"#ffc480":"#bc5c0e");
         const double right=width()-23,bottom=height()-28;
         auto x=[&](double age){return right-age*(right-42)/120;};
-        auto y=[&](double rate){return 13+(960-rate)*(bottom-23)/(last==320?640:320);};
+        const bool show320=last==320 || std::any_of(points.cbegin(),points.cend(),
+            [](const Point& point){return point.rate==320;});
+        auto y=[&](double rate){return 13+(960-rate)*(bottom-23)/(show320?640:320);};
         for(int rate:{960,640,320}){
-            if(rate==320 && last!=320) break;
+            if(rate==320 && !show320) break;
             p.setPen(ink);p.drawText(QPointF(2,y(rate)+4),QString::number(rate));
             p.setPen(QPen(grid,1,Qt::DashLine));p.drawLine(QPointF(42,y(rate)),QPointF(right,y(rate)));
         }
@@ -251,7 +253,9 @@ QWidget* qt_widget(int type,const char* name,const char* text,int event){
         QObject::connect(b,&QComboBox::currentIndexChanged,[event](int v){dashboard_event(event,v);});break;}
     case 9:{
         auto b=new glass::Switch(s);w=b;
-        QObject::connect(b,&QCheckBox::clicked,[event](bool v){dashboard_event(event,v);});break;}
+        // UI Automation can toggle a checkbox without a click. qt_set
+        // blocks signals when refreshing the UI from saved preferences.
+        QObject::connect(b,&QCheckBox::toggled,[event](bool v){dashboard_event(event,v);});break;}
     case 10:{auto b=new QLabel;w=b;b->setPixmap(logo.pixmap(40,40));break;}
     case 11:w=new DashboardWindow;w->setWindowTitle(s);w->setWindowIcon(logo);break;
     case 12:w=new glass::Surface(true);w->setWindowTitle(s);break;

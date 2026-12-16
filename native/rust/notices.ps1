@@ -1,7 +1,7 @@
-param([switch]$Offline)
+param([switch]$Offline,[string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$out="$root/build/rust"
+$out=if ($OutputDirectory) {$OutputDirectory} else {"$root/build/rust"}
 $source="qtbase-everywhere-src-6.10.2.tar.xz"
 $archive="$root/build/$source"
 if (!(Test-Path $archive)) {

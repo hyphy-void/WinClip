@@ -137,10 +137,16 @@ const UPDATE: i32 = 14;
 const SETTINGS: i32 = 15;
 const QUIT: i32 = 16;
 const AUTO_UPDATE: i32 = 17;
+const SOUND: i32 = 18;
+const CALLS: i32 = 19;
+const END_SHARING: i32 = 20;
+const PROTECTION: i32 = 21;
+const CANDIDATE: bool = option_env!("WINCLIP_AUDIO_USB_ID").is_some();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Bluetooth,
+    Resume,
     Disconnect,
     Cancel,
     Busy,
@@ -158,6 +164,116 @@ fn playback_control(s: &Connection) -> (Control, &'static str) {
         (Control::Bluetooth, "连接耳机")
     }
 }
+
+// Only the worker can distinguish a pending dial from an active media stream.
+fn usb_control(s: &Connection, streaming: bool) -> (Control, &'static str) {
+    if s.restore_requested || s.calls == Calls::Switching {
+        return (Control::Busy, "正在恢复…");
+    }
+    match (s.requested, s.busy, streaming) {
+        (true, _, true) if SHARED_USB => (Control::Disconnect, "断开"),
+        (true, _, true) => (Control::Disconnect, "停止镜像"),
+        (true, _, false) => (Control::Cancel, "取消连接"),
+        (false, true, _) if s.resident => (Control::Busy, "正在断开…"),
+        (false, true, _) => (Control::Busy, "正在恢复…"),
+        (false, false, _) if s.resident => (Control::Resume, "连接"),
+        (false, false, _) if SHARED_USB => (Control::Bluetooth, "连接"),
+        (false, false, _) => (Control::Bluetooth, "连接耳机"),
+    }
+}
+
+fn sharing_idle(s: &Connection) -> bool {
+    usb_control(s, false).0 == Control::Resume
+}
+
+fn installed_usb() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| exe.with_file_name("usb").join("winclip-usb.exe").is_file())
+}
+
+fn usb_notice(installed: bool) -> String {
+    let access = if installed {
+        "切换与恢复适配器会使用安装时授权的任务。"
+    } else {
+        "便携版会在连接和恢复时各请求一次管理员授权。"
+    };
+    let notice = "WinClip 将独占这块蓝牙适配器，连接到它的键鼠和其他设备都会断开。请先准备其他输入设备。\n\n耳机会收到 Windows 默认输出的声音，原扬声器也可能同时播放。请先调低音量。";
+    format!("{notice}\n\n{access}要继续连接吗？")
+}
+
+fn confirm_usb() -> bool {
+    use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
+    let message: Vec<_> = usb_notice(installed_usb())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let title = w!("WinClip · 用户态镜像");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TASKMODAL | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+
+#[cfg(feature = "user-mode")]
+#[test]
+fn usb_notice_matches_the_active_audio_route() {
+    for installed in [true, false] {
+        let notice = usb_notice(installed);
+        assert_eq!(notice.contains("便携版"), !installed);
+        assert!(notice.contains("独占") && notice.contains("默认输出"));
+    }
+}
+
+#[test]
+fn usb_controls_wait_for_the_worker_to_release_the_adapter() {
+    let mut state = Connection::new();
+    assert!(usb_control(&state, false).0 == Control::Bluetooth);
+    state.request(true);
+    assert!(usb_control(&state, false).0 == Control::Cancel);
+    state.busy = true;
+    assert!(usb_control(&state, true).0 == Control::Disconnect);
+    state.request(false);
+    assert!(usb_control(&state, true).0 == Control::Busy);
+    assert!(usb_control(&state, false).0 == Control::Busy);
+    state.busy = false;
+    assert!(usb_control(&state, false).0 == Control::Bluetooth);
+}
+
+#[cfg(feature = "shared-usb")]
+#[test]
+fn shared_idle_keeps_the_engine_until_an_explicit_handoff() {
+    let mut s = Connection::new();
+    assert_eq!(usb_stopped(&s, true).0, Action::Configure);
+    assert_eq!(usb_stopped(&s, false).1, "等待 Windows 连接耳机");
+    assert_eq!(usb_control(&s, false).1, "连接");
+    s.request(true);
+    assert_eq!(usb_control(&s, true).1, "断开");
+    s.request(false);
+    assert_eq!(usb_stopped(&s, false).1, "等待 Windows 连接耳机");
+    s.resident = true;
+    s.busy = true;
+    assert_eq!(usb_stopped(&s, true), (Action::Toggle, "正在断开…"));
+    assert!(!sharing_idle(&s));
+    s.busy = false;
+    assert_eq!(usb_stopped(&s, true), (Action::Toggle, "L2HC 已断开"));
+    assert_eq!(usb_control(&s, false).1, "连接");
+    s.idle = Idle::Failed;
+    assert_eq!(usb_stopped(&s, true).0, Action::Toggle);
+    assert!(sharing_idle(&s));
+    s.hand_off();
+    assert!(!sharing_idle(&s));
+    assert_eq!(usb_stopped(&s, true).1, "正在恢复通话设备…");
+    let mut s = Connection::new();
+    s.resident = true;
+    s.request_restore();
+    assert!(!sharing_idle(&s));
+    assert_eq!(usb_stopped(&s, true).1, "正在恢复蓝牙…");
+}
+
 #[test]
 fn offline_button_connects_instead_of_opening_settings() {
     let mut state = Connection::new();
@@ -177,10 +293,17 @@ impl Volume {
     fn new(parent: Layout, show_value: bool) -> Self {
         let holder = parent.add(widget(0, "volume", "", 0), 0, 0);
         let row = holder.layout(false, 10, [5, 5, 16, 5]);
+        let label = if SHARED_USB {
+            "WinClip L2HC 音量"
+        } else if USER_MODE {
+            "L2HC 发送增益"
+        } else {
+            "L2HC 耳机音量"
+        };
         Self {
             holder,
             mute: row.add(widget(16, "sound", "", MUTE), 0, 0),
-            bar: row.add(widget(7, "slider", "L2HC 耳机音量", VOLUME), 1, 0),
+            bar: row.add(widget(7, "slider", label, VOLUME), 1, 0),
             value: show_value.then(|| row.add(widget(13, "level", "—", 0), 0, 0)),
         }
     }
@@ -203,6 +326,7 @@ struct TrayMenu {
     device: Widget,
     volume: Volume,
     bluetooth: Widget,
+    end_sharing: Option<Widget>,
     startup: Widget,
 }
 impl TrayMenu {
@@ -214,9 +338,13 @@ impl TrayMenu {
         col.space(5);
         let volume = Volume::new(col, false);
         let bluetooth = row("bluetooth", "", CONNECT);
+        let end_sharing = SHARED_USB.then(|| row("bluetooth", "结束共享", END_SHARING));
         col.space(6);
         row("quality", "音质与设置", SETTINGS);
         let startup = row("startup", "登录时启动", LOGIN);
+        if USER_MODE {
+            startup.set("visible", 0);
+        }
         col.space(5);
         col.add(widget(1, "divider", "", 0), 0, 0);
         col.space(5);
@@ -227,6 +355,7 @@ impl TrayMenu {
             device,
             volume,
             bluetooth,
+            end_sharing,
             startup,
         }
     }
@@ -240,7 +369,6 @@ impl TrayMenu {
             .holder
             .set("visible", data.volume.is_some() as i32);
         self.bluetooth.text(action);
-        self.bluetooth.enable(connection().disconnect.is_none());
         self.startup.set("checked", data.login as i32);
     }
 }
@@ -372,6 +500,8 @@ struct Dashboard {
     battery: [Widget; 2],
     profile: Widget,
     connect: Widget,
+    calls: Option<Widget>,
+    end_sharing: Option<Widget>,
     action: Cell<Action>,
     control: Cell<Control>,
     volume: Volume,
@@ -385,8 +515,9 @@ struct Dashboard {
     note: Widget,
     apply: Widget,
     appearance: Widget,
-    login: Widget,
-    updates: Widget,
+    protection: Option<Widget>,
+    login: Option<Widget>,
+    updates: Option<Widget>,
     output: Widget,
     device_note: Widget,
     quick_power: [Widget; 2],
@@ -406,7 +537,18 @@ impl Dashboard {
         header.add(widget(10, "", "", 0), 0, 0);
         let brand = header.nested(true, 0, 0);
         brand.label("WinClip", "brand");
-        brand.label("L2HC 协议补丁", "tagline");
+        brand.label(
+            if SHARED_USB && CANDIDATE {
+                "L2HC · 蓝牙共享候选版"
+            } else if SHARED_USB {
+                "L2HC"
+            } else if USER_MODE {
+                "L2HC · 用户态镜像"
+            } else {
+                "L2HC 协议补丁"
+            },
+            "tagline",
+        );
         header.space(0);
         let nav = header.button("音质与设置", "flat", NAV);
         let pages = root.add(widget(4, "", "", 0), 0, 0);
@@ -445,7 +587,11 @@ impl Dashboard {
             "降档 / 回升",
             "待发 / 峰值",
             "调度迟到",
-            "回采丢帧",
+            if SHARED_USB {
+                "回采丢帧 / 发送跳帧"
+            } else {
+                "回采丢帧"
+            },
         ]
         .map(|s| {
             let col = stats.nested(true, 2, 1);
@@ -466,29 +612,70 @@ impl Dashboard {
         let apply = panel.add(widget(3, "primary", "应用音质", APPLY), 0, 1);
         let panel = page.card("panel", 0);
         let row = panel.row();
-        row.label("外观", "heading");
+        row.label(
+            if SHARED_USB {
+                "外观与音量"
+            } else {
+                "外观"
+            },
+            "heading",
+        );
         row.space(0);
         let appearance = row.add(widget(8, "", "外观", THEME), 0, 0);
         appearance.options("跟随系统|浅色|深色", tray::THEME.load(SeqCst) as i32);
-        let row = panel.row();
-        let login = row.add(widget(9, "", "登录 Windows 后在后台启动", LOGIN), 0, 0);
-        row.space(0);
-        let updates = row.add(widget(9, "", "自动检查更新", AUTO_UPDATE), 0, 0);
-        updates.set("checked", update::enabled() as i32);
+        let protection = SHARED_USB.then(|| {
+            let row = panel.row();
+            let toggle = row.add(widget(9, "", "听力保护", PROTECTION), 0, 0);
+            toggle.set("checked", HEARING_PROTECTION.load(SeqCst) as i32);
+            row.space(0);
+            row.label("开启后，100% 音量对应耳机的 64 / 127 档", "muted");
+            toggle
+        });
+        let (login, updates) = if USER_MODE {
+            (None, None)
+        } else {
+            let row = panel.row();
+            let login = row.add(widget(9, "", "登录 Windows 后在后台启动", LOGIN), 0, 0);
+            row.space(0);
+            let updates = row.add(widget(9, "", "自动检查更新", AUTO_UPDATE), 0, 0);
+            updates.set("checked", update::enabled() as i32);
+            (Some(login), Some(updates))
+        };
         let panel = page.card("panel", 0);
         let header = panel.row();
-        header.label("设备与驱动", "heading");
+        header.label(
+            if SHARED_USB {
+                "蓝牙共享与独立输出"
+            } else if USER_MODE {
+                "蓝牙与声音镜像"
+            } else {
+                "设备与驱动"
+            },
+            "heading",
+        );
         header.space(0);
         header.label(concat!("v", env!("CARGO_PKG_VERSION")), "muted");
-        header.button("检查更新", "", UPDATE);
+        if !USER_MODE {
+            header.button("检查更新", "", UPDATE);
+        }
         let output = panel.label("", "muted");
         let device_note = panel.add(widget(14, "muted", "", 0), 0, 0);
         let row = panel.row();
         row.button("蓝牙设置", "", BT);
-        row.button("打开日志", "", LOG);
+        if SHARED_USB {
+            row.button("声音设置", "", SOUND);
+        } else {
+            row.button("打开日志", "", LOG);
+        }
         row.space(0);
-        row.button("退出服务", "", QUIT);
-        row.button("卸载 WinClip", "uninstall", UNINSTALL);
+        let calls = SHARED_USB.then(|| row.button("切换到通话", "", CALLS));
+        let end_sharing = SHARED_USB.then(|| row.button("结束共享", "", END_SHARING));
+        if !SHARED_USB {
+            row.button("退出服务", "", QUIT);
+        }
+        if !USER_MODE {
+            row.button("卸载 WinClip", "uninstall", UNINSTALL);
+        }
         page.space(0);
         let col = quick.layout(true, 13, [15, 15, 15, 12]);
         let row = col.row();
@@ -519,6 +706,8 @@ impl Dashboard {
             battery,
             profile,
             connect,
+            calls,
+            end_sharing,
             action: Cell::new(Action::Configure),
             control: Cell::new(Control::Busy),
             volume,
@@ -532,6 +721,7 @@ impl Dashboard {
             note,
             apply,
             appearance,
+            protection,
             login,
             updates,
             output,
@@ -574,7 +764,17 @@ impl Dashboard {
     }
     fn populate(&self, index: i32) {
         if self.sample.get("currentIndex") == 1 {
-            self.bitrate.options("固定 320 kbps", 0)
+            self.bitrate.options(
+                if SHARED_USB {
+                    "320 kbps"
+                } else {
+                    "固定 320 kbps"
+                },
+                0,
+            )
+        } else if SHARED_USB {
+            self.bitrate
+                .options("自适应|960 kbps|640 kbps|320 kbps", index)
         } else {
             self.bitrate.options(
                 "自适应 · 优先 960 kbps|固定 960 kbps|固定 640 kbps|固定 320 kbps",
@@ -586,13 +786,25 @@ impl Dashboard {
     fn explain(&self) {
         let m = self.selected();
         let tip = match m {
+            0 if SHARED_USB => "根据连接状况自动切换 960 / 640 / 320 kbps。",
             0 => "自动在 960 与 640 kbps 之间切换。",
             48 => "48 kHz 仅开放 320 kbps 固定档。",
+            960 if SHARED_USB => "耳机通话时降至 320 kbps，结束后连接稳定即恢复 960 kbps。",
             960 => "以 640 kbps 起播，连接稳定后锁定 960 kbps。",
             _ => "固定档位不自动降档。",
         };
-        self.note
-            .text(&format!("{tip}  播放中应用音质会短暂重连。"));
+        let reconnect = if !USER_MODE {
+            "播放中应用音质会短暂重连。"
+        } else if (m == 48) == (MODE.load(SeqCst) == 48) {
+            "仅切换码率时无需重连。"
+        } else if SHARED_USB {
+            "请先暂停，重连后确认输出再播放。"
+        } else if installed_usb() {
+            "切换采样率会短暂重连。"
+        } else {
+            "切换采样率会重连，请再次授权。"
+        };
+        self.note.text(&format!("{tip}  {reconnect}"));
         self.apply.enable(m != MODE.load(SeqCst));
     }
     fn page(&self, settings: bool) {
@@ -619,9 +831,14 @@ impl Dashboard {
         self.action.set(data.action);
         let paused = paused();
         // A late click on Cancel must not start a fresh stream.
-        let (control, label) = playback_control(&connection());
+        let (control, label) = if USER_MODE {
+            usb_control(&connection(), data.streaming)
+        } else {
+            playback_control(&connection())
+        };
         self.control.set(control);
         let s = match data.action {
+            _ if USER_MODE => &data.status,
             Action::Connecting if paused => &data.status,
             Action::Connecting if audio::repair::stalled() => "暂未连接，请检查音质与设置",
             Action::Connecting => "正在准备音频输出…",
@@ -638,7 +855,17 @@ impl Dashboard {
         self.quick_state
             .text(&compact_status.replace("   ·   ", "  ·  "));
         let connected = data.streaming && !paused;
-        let power = data.power.filter(|_| connected);
+        let shared_idle = control == Control::Resume;
+        for button in [self.end_sharing, self.menu.end_sharing]
+            .into_iter()
+            .flatten()
+        {
+            button.set("visible", i32::from(shared_idle));
+        }
+        if let Some(button) = self.calls {
+            button.set("visible", i32::from(connected || shared_idle));
+        }
+        let power = data.power.filter(|_| connected && !USER_MODE);
         let percent = power.map_or_else(String::new, |v| format!("{v}%"));
         for [icon, label] in [self.battery, self.quick_power] {
             label.text(&percent);
@@ -661,20 +888,75 @@ impl Dashboard {
                 );
             }
         }
-        self.profile.text(&profile());
+        if SHARED_USB && connected && VOLUME_WAIT.load(SeqCst) {
+            self.profile.text("听力保护已静音，等待耳机确认音量");
+        } else if SHARED_USB && connection().calls == Calls::Windows {
+            self.profile
+                .text("在通话应用中选择 FreeClip 2 耳机和麦克风");
+        } else if shared_idle {
+            let state = connection();
+            let failed = state.online == Some(true) && state.idle == Idle::Failed;
+            drop(state);
+            self.profile.text(if failed {
+                "Windows 蓝牙已连接，请重试 L2HC"
+            } else {
+                "WinClip 输出已静音，可在设置中结束共享"
+            });
+        } else if SHARED_USB && !connected && connection().resident {
+            let online = connection().online == Some(true);
+            self.profile.text(if online {
+                "Windows 蓝牙已连接，正在启动 L2HC"
+            } else {
+                "正在等待 Windows 蓝牙连接"
+            });
+        } else if SHARED_USB && !connected && data.action == Action::Toggle && !connection().busy {
+            self.profile.text("切换蓝牙共享时，其他蓝牙设备会短暂断开");
+        } else {
+            self.profile.text(&profile());
+        }
         let action = match data.action {
             Action::Enable => "打开声音设置",
+            Action::Configure if SHARED_USB => "恢复蓝牙",
+            Action::Configure if USER_MODE => "查看恢复方法",
             Action::Configure => "配置设备",
             _ => label,
         };
         self.menu.sync(data, compact_status, action);
+        self.menu.bluetooth.enable(if USER_MODE {
+            control != Control::Busy
+        } else {
+            connection().disconnect.is_none()
+        });
         for b in [self.connect, self.quick_connect] {
             b.text(action);
             b.enable(!ready || control != Control::Busy);
         }
         self.volume.sync(data.volume);
         self.quick_volume.sync(data.volume);
-        if self.pages.get("currentIndex") == 1 {
+        if self.pages.get("currentIndex") == 1 && USER_MODE {
+            if data.action == Action::Configure {
+                self.output.text("蓝牙适配器尚未恢复");
+                self.device_note.text(if SHARED_USB {
+                    "请确认没有其他播放器占用适配器，返回设备页点击「恢复蓝牙」。若失败，请退出 WinClip，在程序目录运行 .\\WinClip.exe --restore。"
+                } else {
+                    "请先退出 WinClip，确认没有其他播放器占用适配器。在程序目录运行 .\\WinClip.exe --restore。"
+                });
+            } else if SHARED_USB {
+                if connected {
+                    self.output
+                        .text(&format!("独立输出   {}", audio::output_name()));
+                } else if shared_idle {
+                    self.output.text("WinClip L2HC 暂停发送");
+                } else {
+                    self.output.text(compact_status);
+                }
+                self.device_note.text("连接和断开会同步到 Windows 蓝牙。开启或结束共享时，其他蓝牙设备会短暂断开。\n音乐输出请选择 WinClip L2HC。耳机通话时优先保障语音，音乐可能断续。");
+            } else {
+                self.output
+                    .text(&format!("镜像来源   {}", audio::output_name()));
+                self.device_note.text("WinClip 独占蓝牙适配器，其他蓝牙设备会断开。停止镜像时将恢复原厂驱动。\n滑块仅调节发往耳机的音量，原输出设备可能同时播放。");
+            }
+        } else if self.pages.get("currentIndex") == 1 {
             if data.volume.is_some() {
                 self.output
                     .text(&format!("音频输出   {}", audio::output_name()));
@@ -694,7 +976,9 @@ impl Dashboard {
                     "请在 Windows 中配对 FreeClip 2，再运行安装程序。"
                 },
             );
-            self.login.set("checked", data.login as i32);
+            if let Some(login) = self.login {
+                login.set("checked", data.login as i32);
+            }
         }
         let last = data.history.last();
         let live = connected
@@ -751,6 +1035,23 @@ impl Dashboard {
     fn sync(&self) {
         let paused = paused();
         let streaming = STREAMING.load(SeqCst) && !paused;
+        let volume = audio::volume().ok();
+        let history = HISTORY.lock().unwrap().clone();
+        if USER_MODE {
+            let (action, status) = usb_status();
+            self.render(&Snapshot {
+                status,
+                action,
+                volume,
+                installed: false,
+                login: false,
+                power: None,
+                streaming,
+                history,
+                now: Instant::now(),
+            });
+            return;
+        }
         let peer = if paused { (0, 0) } else { radio::peer() };
         // The Windows hands-free node can keep its last value even in the case.
         // Only prefetch while Bluetooth is up. Once streaming, the media link
@@ -764,8 +1065,6 @@ impl Dashboard {
                     None
                 }
             });
-        let volume = audio::volume().ok();
-        let history = HISTORY.lock().unwrap().clone();
         let installed = radio::device().is_ok();
         self.render(&Snapshot {
             status: status(),
@@ -798,11 +1097,47 @@ impl Dashboard {
                 unsafe { qt_show(self.quick.0, 0) };
                 match self.action.get() {
                     Action::Enable => tray::open("ms-settings:sound")?,
+                    Action::Configure if SHARED_USB => {
+                        if home().join("restore.json").exists() {
+                            let mut state = connection();
+                            if !state.resident {
+                                state.request_restore();
+                            }
+                        }
+                    }
                     Action::Configure => {
                         self.show(false);
                         self.page(true)
                     }
                     Action::Toggle | Action::Connecting => match self.control.get() {
+                        Control::Resume => {
+                            // A stale click must never silently take over the radio again.
+                            let mut state = connection();
+                            if sharing_idle(&state) {
+                                state.request(true);
+                                state.dialing = true;
+                            }
+                        }
+                        Control::Bluetooth if SHARED_USB => {
+                            let mut state = connection();
+                            if !state.busy
+                                && !state.requested
+                                && !state.resident
+                                && !home().join("restore.json").exists()
+                            {
+                                // Don't let OEM restoration undo a cancel or failed attempt.
+                                state.online = Some(true);
+                                state.request(true);
+                            }
+                        }
+                        Control::Bluetooth if USER_MODE => {
+                            if confirm_usb() {
+                                connection().request(true);
+                            }
+                        }
+                        Control::Disconnect | Control::Cancel if USER_MODE => {
+                            connection().request(false);
+                        }
                         Control::Bluetooth => connection().request(true),
                         Control::Disconnect => radio::request_disconnect()?,
                         Control::Cancel => {
@@ -841,16 +1176,45 @@ impl Dashboard {
                 tray::THEME.store(value as usize, SeqCst);
                 self.theme()
             }
-            LOGIN => {
+            PROTECTION if SHARED_USB => {
+                let enabled = value != 0;
+                let result = std::fs::create_dir_all(home()).and_then(|_| {
+                    std::fs::write(
+                        home().join("rust-hearing-protection"),
+                        if enabled { "on" } else { "off" },
+                    )
+                });
+                if enabled || result.is_ok() {
+                    HEARING_PROTECTION.store(enabled, SeqCst);
+                }
+                if let Some(toggle) = self.protection {
+                    toggle.set("checked", HEARING_PROTECTION.load(SeqCst) as i32);
+                }
+                result?;
+            }
+            LOGIN if !USER_MODE => {
                 tray::login(Some(value != 0))?;
             }
             BT => tray::open("ms-settings:bluetooth")?,
+            SOUND if SHARED_USB => tray::open("ms-settings:sound")?,
+            END_SHARING if SHARED_USB => {
+                let mut state = connection();
+                if sharing_idle(&state) {
+                    state.request_restore();
+                }
+            }
+            CALLS if SHARED_USB => {
+                connection().hand_off();
+                self.page(false);
+            }
             LOG => tray::open(&home().join("rust.log").to_string_lossy())?,
-            UNINSTALL => tray::open_uninstaller()?,
-            UPDATE => update::check(true),
-            AUTO_UPDATE => {
+            UNINSTALL if !USER_MODE => tray::open_uninstaller()?,
+            UPDATE if !USER_MODE => update::check(true),
+            AUTO_UPDATE if !USER_MODE => {
                 let result = update::set_enabled(value != 0);
-                self.updates.set("checked", update::enabled() as i32);
+                if let Some(updates) = self.updates {
+                    updates.set("checked", update::enabled() as i32);
+                }
                 result?;
             }
             SETTINGS => {
@@ -870,31 +1234,34 @@ pub struct Sample {
     pub frames: u64,
     pub rate: i16,
     pub high: i32,
+    pub low_frames: u64,
     pub down: u32,
     pub up: u32,
     pub pending: usize,
     pub peak: usize,
     pub late: u64,
     pub drops: u64,
+    pub skipped: usize,
 }
 impl Sample {
     fn metrics(&self) -> [String; 6] {
         let share = self.high as f64 / self.frames as f64;
-        let avg = if self.rate == 320 {
-            320.
-        } else {
-            640. + 320. * share
-        };
+        let avg = 640. + 320. * (share - self.low_frames as f64 / self.frames as f64);
         [
             format!("{:.1}%", share * 100.),
             format!("{avg:.1}"),
             format!("{} / {}", self.down, self.up),
             format!("{} / {}", self.pending, self.peak),
             self.late.to_string(),
-            self.drops.to_string(),
+            if SHARED_USB {
+                format!("{} / {}", self.drops, self.skipped)
+            } else {
+                self.drops.to_string()
+            },
         ]
     }
 }
+#[derive(Clone)]
 struct Snapshot {
     now: Instant,
     status: String,
@@ -911,12 +1278,89 @@ pub fn profile() -> String {
     let rate = if m == 48 { 48 } else { 96 };
     let detail = match m {
         0 => "自适应".into(),
+        48 if SHARED_USB => "320 kbps".into(),
         48 => "固定 320 kbps".into(),
+        _ if SHARED_USB => format!("{m} kbps"),
         _ => format!("固定 {m} kbps"),
     };
     format!("{rate} kHz   /   24 bit   ·   {detail}")
 }
+fn stream_status() -> Option<String> {
+    if !STREAMING.load(SeqCst) {
+        return None;
+    }
+    let history = HISTORY.lock().unwrap();
+    let v = history.last()?;
+    Some(if v.stamp.elapsed().as_secs() >= 3 {
+        "等待音频流恢复".into()
+    } else {
+        format!("L2HC 已启用   ·   {} kbps", v.rate)
+    })
+}
+
+fn usb_status() -> (Action, String) {
+    let s = connection();
+    if s.requested {
+        drop(s);
+        return (
+            Action::Toggle,
+            stream_status().unwrap_or_else(|| "正在连接耳机…".into()),
+        );
+    }
+    // The recovery record belongs to the engine until it has released WinUSB.
+    let recovery = !s.resident && !s.busy && home().join("restore.json").exists();
+    let (action, status) = usb_stopped(&s, recovery);
+    (action, status.into())
+}
+
+fn usb_stopped(s: &Connection, recovery: bool) -> (Action, &'static str) {
+    let status = if s.calls == Calls::Switching {
+        "正在恢复通话设备…"
+    } else if s.restore_requested {
+        "正在恢复蓝牙…"
+    } else if s.resident && s.busy {
+        "正在断开…"
+    } else if s.busy {
+        "正在恢复蓝牙…"
+    } else if s.resident {
+        if s.idle == Idle::Failed {
+            "L2HC 连接失败"
+        } else {
+            "L2HC 已断开"
+        }
+    } else if recovery {
+        return (
+            Action::Configure,
+            if SHARED_USB {
+                "上次连接中断，请恢复蓝牙"
+            } else {
+                "待恢复蓝牙，请查看设置"
+            },
+        );
+    } else if s.calls == Calls::Windows {
+        "已切换到 Windows 通话"
+    } else if s.calls == Calls::Disabled {
+        "Windows 已禁用耳机麦克风"
+    } else if s.calls == Calls::Unavailable {
+        "通话设备未就绪，请检查蓝牙"
+    } else if s.idle == Idle::Failed {
+        "连接失败，请查看日志"
+    } else if SHARED_USB {
+        if s.online == Some(true) {
+            "已暂停自动连接，等待下次重连"
+        } else {
+            "等待 Windows 连接耳机"
+        }
+    } else {
+        "等待手动连接"
+    };
+    (Action::Toggle, status)
+}
+
 pub fn status() -> String {
+    if USER_MODE {
+        return usb_status().1;
+    }
     {
         let state = connection();
         if state.disconnect.is_some() {
@@ -939,14 +1383,8 @@ pub fn status() -> String {
             .into();
         }
     }
-    if STREAMING.load(SeqCst)
-        && let Some(v) = HISTORY.lock().unwrap().last()
-    {
-        return if v.stamp.elapsed().as_secs() >= 3 {
-            "等待音频流恢复".into()
-        } else {
-            format!("L2HC 已启用   ·   {} kbps", v.rate)
-        };
+    if let Some(s) = stream_status() {
+        return s;
     }
     if connection().dialing {
         return "正在连接耳机…".into();
@@ -1050,12 +1488,14 @@ fn render_dashboard() {
                 960
             },
             high: 7519,
+            low_frames: 0,
             down: 1,
             up: 1,
             peak: 12,
             pending: 2,
             late: 0,
             drops: 0,
+            skipped: 0,
         })
         .collect();
     let mut model = Snapshot {
@@ -1070,7 +1510,15 @@ fn render_dashboard() {
         status: "L2HC 已启用   ·   960 kbps".into(),
     };
     for (index, theme) in [(1, "light"), (2, "dark")] {
+        let theme = if SHARED_USB {
+            format!("shared-{theme}")
+        } else if USER_MODE {
+            format!("usermode-{theme}")
+        } else {
+            theme.to_string()
+        };
         connection().observe(Some(true));
+        connection().resident = SHARED_USB;
         assert!(connection().requested);
         d.appearance.set("currentIndex", index);
         for (page, w) in [("home", d.main), ("settings", d.main), ("quick", d.quick)] {
@@ -1123,6 +1571,67 @@ fn render_dashboard() {
         assert!(d.control.get() == Control::Disconnect);
         assert_eq!(d.menu.startup.get("checked"), 0);
         assert_eq!(d.menu.bluetooth.get("visible"), 1);
+        if USER_MODE {
+            assert_eq!(d.menu.startup.get("visible"), 0);
+            d.page(true);
+            assert!(d.login.is_none() && d.updates.is_none());
+            assert_eq!(d.protection.is_some(), SHARED_USB);
+            if let Some(toggle) = d.protection {
+                assert_eq!(toggle.get("checked"), 1);
+            }
+            d.page(false);
+            connection().busy = true;
+            d.event(CONNECT, 0).unwrap();
+            assert!(paused());
+            let restoring = Snapshot {
+                status: status(),
+                streaming: false,
+                ..model.clone()
+            };
+            assert_eq!(
+                restoring.status,
+                if SHARED_USB {
+                    "正在断开…"
+                } else {
+                    "正在恢复蓝牙…"
+                }
+            );
+            d.render(&restoring);
+            for b in [d.connect, d.quick_connect, d.menu.bluetooth] {
+                assert_eq!(b.get("enabled"), 0);
+            }
+            if SHARED_USB {
+                connection().busy = false;
+                let idle = Snapshot {
+                    status: status(),
+                    ..restoring
+                };
+                d.render(&idle);
+                assert!(d.control.get() == Control::Resume);
+                assert_eq!(d.menu.end_sharing.unwrap().get("visible"), 1);
+                d.page(false);
+                for button in [d.calls, d.end_sharing] {
+                    assert_eq!(button.unwrap().get("visible"), 0);
+                }
+                d.page(true);
+                for button in [d.calls, d.end_sharing] {
+                    assert_eq!(button.unwrap().get("visible"), 1);
+                }
+                d.page(false);
+                let file = format!("../../build/rust-{theme}-idle.png");
+                assert!(unsafe { qt_capture(d.main.0, c(&file).as_ptr()) });
+                d.event(CONNECT, 0).unwrap();
+                assert!(!paused());
+                connection().request(false);
+                d.render(&idle);
+                connection().resident = false;
+                d.event(CONNECT, 0).unwrap();
+                assert!(paused());
+            }
+            *connection() = Connection::new();
+            unsafe { qt_show(menu, 0) };
+            continue;
+        }
         assert!(unsafe { qt_test_menu(menu) });
         d.page(false);
         let mode = MODE.swap(960, SeqCst);
@@ -1258,8 +1767,27 @@ fn render_dashboard() {
     d.bitrate.set("currentIndex", 1);
     d.explain();
     assert_eq!(d.selected(), 960);
-    let file = c("../../build/rust-fixed960-settings.png");
+    let file = c(if SHARED_USB {
+        "../../build/rust-shared-fixed960-settings.png"
+    } else if USER_MODE {
+        "../../build/rust-usermode-fixed960-settings.png"
+    } else {
+        "../../build/rust-fixed960-settings.png"
+    });
     assert!(unsafe { qt_capture(d.main.0, file.as_ptr()) });
+    if SHARED_USB {
+        let previous = MODE.swap(960, SeqCst);
+        connection().observe(Some(true));
+        connection().resident = true;
+        d.page(false);
+        d.render(&model);
+        assert_eq!(profile(), "96 kHz   /   24 bit   ·   960 kbps");
+        let file = c("../../build/rust-shared-fixed960-home.png");
+        assert!(unsafe { qt_capture(d.main.0, file.as_ptr()) });
+        *connection() = Connection::new();
+        MODE.store(previous, SeqCst);
+        d.page(true);
+    }
     d.sample.set("currentIndex", 1);
     d.populate(0);
     assert_eq!(d.selected(), 48);
@@ -1290,12 +1818,14 @@ fn drag_refresh_budget() {
             frames: 25 * (i + 1),
             rate: 960,
             high: (25 * i) as i32,
+            low_frames: 0,
             down: 0,
             up: 0,
             pending: 1,
             peak: 5,
             late: 0,
             drops: 0,
+            skipped: 0,
         })
         .collect();
     unsafe {
@@ -1333,5 +1863,5 @@ fn drag_refresh_budget() {
     }
     shutdown();
     assert!(deferred, "device poll ran inside native move loop");
-    assert!(resumed, "device poll did not resume after move");
+    assert_eq!(resumed, !USER_MODE, "unexpected battery polling after move");
 }

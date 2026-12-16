@@ -428,6 +428,133 @@ pub fn stock_sink(peer: u64) -> bool {
         .is_some_and(|service| service.eq_ignore_ascii_case("BthA2dp"))
 }
 
+// Resolve the target again after Windows retakes the USB radio. Device
+// instance handles from a previous PnP enumeration cannot be cached.
+pub fn call_nodes(peer: u64) -> (Option<u32>, Option<u32>) {
+    (
+        peer_node(peer, r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}", "_"),
+        peer_node(peer, r"BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}", "_"),
+    )
+}
+
+// With the shared controller Windows removes the MMDevice on disconnect,
+// but the paired hands-free driver's Wave filter stays registered. Resolve
+// it afresh below this peer's service, never by display name or default mic.
+pub fn reconnect_hands_free(peer: u64) -> Result<()> {
+    use windows::Win32::Media::KernelStreaming::*;
+    const IOCTL_KS_PROPERTY: u32 = 0x002f0003;
+    let service = call_nodes(peer)
+        .0
+        .ok_or_else(|| anyhow::anyhow!("未找到耳机免提服务"))?;
+    let category = GUID::from_u128(KSCATEGORY_AUDIO.to_u128());
+    let mut child = 0;
+    let mut paths = Vec::new();
+    unsafe {
+        ensure!(
+            CM_Get_Child(&mut child, service, 0) == CR_SUCCESS,
+            "未找到免提音频设备"
+        );
+        loop {
+            if let Some(id) = node_string(child, &DEVPKEY_Device_InstanceId)
+                && id
+                    .to_ascii_uppercase()
+                    .starts_with(r"BTHHFENUM\BTHHFPAUDIO\")
+            {
+                let id: Vec<_> = id.encode_utf16().chain([0]).collect();
+                let mut n = 0;
+                ensure!(
+                    CM_Get_Device_Interface_List_SizeW(&mut n, &category, id.as_ptr(), 0)
+                        == CR_SUCCESS
+                );
+                let mut buf = vec![0; n as usize];
+                ensure!(
+                    CM_Get_Device_Interface_ListW(&category, id.as_ptr(), buf.as_mut_ptr(), n, 0)
+                        == CR_SUCCESS
+                );
+                for path in buf.split(|&c| c == 0) {
+                    if String::from_utf16_lossy(path)
+                        .to_ascii_lowercase()
+                        .ends_with(r"\wave")
+                    {
+                        paths.push(std::ffi::OsString::from_wide(path));
+                    }
+                }
+            }
+            let prev = child;
+            if CM_Get_Sibling(&mut child, prev, 0) != CR_SUCCESS {
+                break;
+            }
+        }
+        ensure!(paths.len() == 1, "免提音频接口数量异常: {}", paths.len());
+        let filter = File::options().read(true).write(true).open(&paths[0])?;
+        let mut property = KSIDENTIFIER::default();
+        property.Anonymous.Anonymous = KSIDENTIFIER_0_0 {
+            Set: KSPROPSETID_BtAudio,
+            Id: KSPROPERTY_ONESHOT_RECONNECT.0 as u32,
+            Flags: KSPROPERTY_TYPE_GET,
+        };
+        let mut used = 0;
+        if DeviceIoControl(
+            filter.as_raw_handle(),
+            IOCTL_KS_PROPERTY,
+            (&raw const property).cast(),
+            size_of_val(&property) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut used,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub fn freeclip_address() -> Result<u64> {
+    use windows_sys::Win32::Devices::Bluetooth::*;
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: 1,
+        fReturnConnected: 1,
+        fReturnRemembered: 1,
+        ..Default::default()
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    let mut peers = vec![];
+    unsafe {
+        let find = BluetoothFindFirstDevice(&params, &mut info);
+        ensure!(!find.is_null(), "未找到 Windows 已配对的蓝牙设备");
+        loop {
+            let end = info
+                .szName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szName.len());
+            if info.fAuthenticated != 0
+                && String::from_utf16_lossy(&info.szName[..end])
+                    .trim()
+                    .eq_ignore_ascii_case("HUAWEI FreeClip 2")
+            {
+                peers.push(info.Address.Anonymous.ullLong);
+            }
+            if BluetoothFindNextDevice(find, &mut info) == 0 {
+                let code = GetLastError();
+                BluetoothFindDeviceClose(find);
+                ensure!(code == ERROR_NO_MORE_ITEMS, "蓝牙设备枚举失败 {code}");
+                break;
+            }
+        }
+    }
+    peers.sort_unstable();
+    peers.dedup();
+    ensure!(peers.len() == 1, "请在 Windows 中配对一副 FreeClip 2");
+    Ok(peers[0])
+}
+
 // Once disable succeeds we must finish enabling the same service even if the
 // Bluetooth link drops or the player is already shutting down.
 fn cycle_sink(mut set: impl FnMut(bool) -> u32, mut delay: impl FnMut()) -> Result<()> {

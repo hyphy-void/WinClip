@@ -30,9 +30,12 @@
   </picture>
 </p>
 
-## 🎧 用你喜欢的播放器听歌
+> [!NOTE]
+> **[蓝牙共享版 · 滚动测试](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)** 已合入主分支。仅验证 MediaTek MT6639（0489:E110）和 FreeClip 2，自动跟随 Windows 蓝牙连接，支持耳机麦克风和三方音量同步。USB PID 申请期间提供[源码和本机私测步骤](native/usb/README.md)。下方正式版下载和安装步骤仍对应双驱动版。
 
-WinClip 会在 Windows 中添加一副虚拟耳机。无论是音乐、视频还是游戏，发往这副虚拟耳机的声音都会在电脑上实时编码成 L2HC，再通过蓝牙传给 FreeClip 2。
+## 🎧 好音质，少折腾
+
+连上 FreeClip 2，照常听歌、追剧、打游戏。WinClip 默认会根据蓝牙连接状况自动调节音质，不用来回改设置。
 
 - **🔗 自动切换**　耳机连上 Windows，WinClip 就会自动启用 L2HC。
 - **📈 实时码率**　最近两分钟的升降档都画在曲线上，什么时候跑到 960 kbps 一目了然。

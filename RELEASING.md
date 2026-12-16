@@ -18,7 +18,24 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 
 安装测试使用同一个 NSIS 安装器的 `/S /PORTABLE /D=新目录` 模式。它解包实际程序、依赖、许可和驱动文件，跳过设备预检、托盘退出、快捷方式、注册表、管理员操作及设备部署。空目录测试核对三个 PE 的文件与产品版本，运行驱动包哈希校验并编码一帧静音。保留测试目录以便检查。
 
-## 发布顺序
+## 蓝牙共享版滚动测试
+
+推送到 `main` 后，Windows 工作流通过检查才会刷新 [shared-rolling 预发布](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)，说明来自 [docs/shared-rolling.md](docs/shared-rolling.md)。工作流检查当前主分支，跳过过期提交。只更新无附件的源码预发布，不改变 Latest。GitHub 自动生成源码压缩包。两项 USB 编号获批并完成候选包验收前，请勿上传私测二进制。
+
+新装测试需覆盖已有兼容 USBip、未安装 USBip、现有安装不完整和下载失败。首次安装 USBip 完成后应返回 3010，提示手动重启。可运行 `build/usb-session/Release/winclip-prerequisite.exe check` 检查现有依赖，0 表示可复用，10 表示未安装。用 `verify <官方安装文件路径>` 单独校验安装程序，不执行安装。
+
+## 蓝牙共享版的独立验收
+
+下方的标签工作流仍只发布原版。共享版沿用桌面程序版本号，禁止将本地的 `WinClip-Shared-Setup.exe` 当作正式版上传。
+
+1. 按[用户态版文档](native/usb/README.md)准备依赖，在本机执行 `& tests/usb-ids.ps1` 和 `& native/rust/build.ps1 -SharedUsb`。构建会执行 Rust、Python、USB 助手测试，并生成 `usb-notices/Review.md`。核实其中的版本、原生依赖、许可和对应源码交付，检查安装器及可执行文件签名。
+2. 按[设备编号说明](docs/usb-id-request/README.md)核实两个标识的分配依据，用 `-SharedUsb -ForDistribution` 和已分配的两组编号重建。检查独立生成的 `WinClip-Shared-Candidate-Setup.exe` 和候选目录，确认包内没有自研驱动、固件、USBip 客户端、配对信息或日志。验证独立安装的 USBip 版本、签名与卸载入口。
+3. 在目标 Windows 环境安装候选包，用 `tests/shared-usb.ps1 -Player "$env:ProgramFiles\WinClipUSB\WinClip.exe" -Seconds 300 -Cycles 3 -CheckCalls` 复测。另测双路有声输出、持续播放、耳机重连、通话与返回、故障恢复、睡眠唤醒和卸载。麦克风实测须事先征得使用者同意。记录设备、驱动版本、时长、丢帧、剩余队列、异常及复现步骤。验证普通用户启动不弹 UAC，卸载后保留原配对和独立的 USBip 安装。
+4. 按[常驻共享复测](native/usb/README.md#常驻共享复测)验证停止和启动 L2HC 时两台虚拟设备持续在线，默认设置下其他耳机播放和默认输出保持稳定。测试时使用安装目录中的播放器和候选包的设备编号。结束共享或退出托盘后检查两台虚拟设备都已移除，原厂蓝牙已恢复。
+
+安装后运行 `& tests/shared-install.ps1 -Payload $candidateDirectory`，传入本次生成的候选目录。它只读核对文件哈希、任务和卸载入口。再核对 `build/usb-sources/` 下与本次候选目录同名的源码目录及其摘要。共享版安装包和对应源码需要一起交付。
+
+## 原版发布顺序
 
 1. 更新 CHANGELOG.md 和版本。检查工作区，确认没有录音、配对资料、日志或本机配置。提交到 main 后等待 Windows 工作流成功。
 2. 在同一提交执行 `$tag = "v$(& native/version.ps1)"`，再执行 `git tag -a $tag -m "WinClip $tag"` 和 `git push origin $tag`。普通分支、PR 和手动运行只有读权限。版本不符的标签会失败。
