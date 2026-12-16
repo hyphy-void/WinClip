@@ -18,6 +18,12 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 
 安装测试使用同一个 NSIS 安装器的 `/S /PORTABLE /D=新目录` 模式。它解包实际程序、依赖、许可和驱动文件，跳过设备预检、托盘退出、快捷方式、注册表、管理员操作及设备部署。空目录测试核对三个 PE 的文件与产品版本，运行驱动包哈希校验并编码一帧静音。保留测试目录以便检查。
 
+## 蓝牙共享版滚动测试
+
+推送到 `main` 后，Windows 工作流通过检查才会刷新 [shared-rolling 预发布](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)，说明来自 [docs/shared-rolling.md](docs/shared-rolling.md)。工作流检查当前主分支，跳过过期提交。只更新无附件的源码预发布，不改变 Latest。GitHub 自动生成源码压缩包。两项 USB 编号获批并完成候选包验收前，请勿上传私测二进制。
+
+新装测试需覆盖已有兼容 USBip、未安装 USBip、现有安装不完整和下载失败。首次安装 USBip 完成后应返回 3010，提示手动重启。可运行 `build/usb-session/Release/winclip-prerequisite.exe check` 检查现有依赖，0 表示可复用，10 表示未安装。用 `verify <官方安装文件路径>` 单独校验安装程序，不执行安装。
+
 ## 蓝牙共享版的独立验收
 
 下方的标签工作流仍只发布原版。共享版沿用桌面程序版本号，禁止将本地的 `WinClip-Shared-Setup.exe` 当作正式版上传。

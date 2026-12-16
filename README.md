@@ -31,7 +31,7 @@
 </p>
 
 > [!NOTE]
-> **本分支新增[用户态桌面版](native/usb/README.md)**，安装时授权一次，播放时使用微软 WinUSB 和 WASAPI 回环，无需自研内核驱动或测试启动。仅验证 MediaTek MT6639（0489:E110）和 FreeClip 2。镜像期间独占该适配器，其他蓝牙设备会断开，原扬声器可能同时出声。下方正式版下载、虚拟输出和安装步骤仍对应原来的双驱动版。
+> **[蓝牙共享版 · 滚动测试](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)** 已合入主分支。仅验证 MediaTek MT6639（0489:E110）和 FreeClip 2，自动跟随 Windows 蓝牙连接，支持耳机麦克风和三方音量同步。USB PID 申请期间提供[源码和本机私测步骤](native/usb/README.md)。下方正式版下载和安装步骤仍对应双驱动版。
 
 ## 🎧 好音质，少折腾
 
