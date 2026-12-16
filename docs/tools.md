@@ -6,7 +6,7 @@
 
 ## 首次构建播放器
 
-需要 Git、Python 3.12 或更高版本（实测 3.14 x64）、Visual Studio 2026 C++ Build Tools、Windows SDK、支持 VS 2026 的 CMake、Rustup 的 stable MSVC 工具链。运行 `.\setup.cmd` 创建独立 Python 环境、构建 DLL 和工具、编译驱动辅助程序并测试。构建期间不会切换驱动。
+需要 Git、Python 3.12 或更高版本（实测 3.14 x64）、Visual Studio 2026 C++ Build Tools、Windows SDK、支持所选 VS 版本的 CMake、Rustup 的 stable MSVC 工具链。运行 `.\setup.cmd` 创建独立 Python 环境、构建 DLL 和工具、编译驱动辅助程序并测试。默认生成器为 VS 2026，使用 VS 2022 时在首次配置前设置 `$env:CMAKE_GENERATOR = 'Visual Studio 17 2022'`。构建期间不会切换驱动。
 
 - [Bumble](https://github.com/google/bumble) 负责蓝牙协议，SoundCard 负责系统回环。依赖见 [requirements.txt](../player/requirements.txt)。
 - 使用 [BlueCaster 固定版本](https://github.com/SeiyaFunaokaJP/BlueCaster/tree/9033e086dead171a1fa32ca688ec87823e36be7c) 的驱动辅助程序和 MediaTek 初始化资料，保留 [MIT 声明](../player/LICENSE-BlueCaster.txt)。MT6639 的 RAM 固件从本机原厂驱动包读取，未随项目分发。

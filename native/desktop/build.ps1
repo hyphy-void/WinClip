@@ -13,7 +13,8 @@ try {
         if ($LASTEXITCODE) {throw 'Build native components first'}
         # Prefer the interpreter's runtime DLLs, without other SDKs on PATH.
         $env:Path="$prefix\Library\bin;$prefix;$prefix\DLLs;$env:windir\System32;$env:windir;$root\build\venv\Scripts"
-        & $py -m PyInstaller -y --clean --windowed --onefile --name WinClip `
+        $resource = & "$root/native/python-version.ps1" -Name WinClip -Directory $out
+        & $py -m PyInstaller -y --clean --windowed --onefile --name WinClip --version-file $resource `
             --icon "$root/native/desktop/winclip.ico" --add-data "$root/native/desktop/winclip.ico:." `
             --add-binary "$root/build/dll/Release/l2hc_native.dll:build/dll/Release" `
             --collect-data soundcard --paths . --paths player --distpath build/desktop/dist `

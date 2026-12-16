@@ -2,6 +2,8 @@
 
 这是蓝牙共享版的滚动测试入口。主分支通过 Windows 检查后更新。需要现有正式版，请前往[正式版下载页](https://github.com/hyphy-void/WinClip/releases/latest)。
 
+[Code signing policy](https://github.com/hyphy-void/WinClip/blob/shared-rolling/CODE_SIGNING.md) · [隐私政策](https://github.com/hyphy-void/WinClip/blob/shared-rolling/PRIVACY.md)
+
 ### 本次更新
 
 - 独立输出改用 USB Audio 2.0，保留耳机图标。Windows 输出名称沿用蓝牙设备名并加上 `(L2HC)`，例如 **HUAWEI FreeClip 2 (L2HC)**。在本次测试的 Windows 11 设备上，属性页已不再显示「音频增强」。

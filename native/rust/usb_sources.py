@@ -91,6 +91,15 @@ def prepare(payload, toc, offline):
     verify(payload / "usb/_internal/usb1/libusb-1.0.dll", DLL_SHA256)
     files = [archive(name, offline) for name in SOURCES]
     verify_wrapper(toc, BUILD / WRAPPER)
+    # Ship upstream authors and terms alongside the DLL, even when the
+    # wrapper's wheel only includes notices for the Python binding.
+    with tarfile.open(BUILD / LIBUSB) as package:
+        for name in ("AUTHORS", "COPYING"):
+            member = package.getmember(f"libusb-1.0.29/{name}")
+            if not member.isfile():
+                raise ValueError(f"Unexpected libusb {name} entry")
+            target = payload / "usb-notices" / f"libusb-{name}.txt"
+            target.write_bytes(package.extractfile(member).read())
     destination = BUILD / "usb-sources" / payload.name
     destination.mkdir(parents=True, exist_ok=True)
     lines = []

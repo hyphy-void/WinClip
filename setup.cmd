@@ -1,14 +1,15 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not defined CMAKE_GENERATOR set "CMAKE_GENERATOR=Visual Studio 18 2026"
 if not exist build mkdir build
 if not exist build\venv\Scripts\python.exe (
   python -m venv build\venv || goto fail
 )
 build\venv\Scripts\python.exe -m pip install -r player\requirements.txt || goto fail
-cmake -S . -B build\msvc -G "Visual Studio 18 2026" -A x64 -DBUILD_SHARED_LIBS=OFF || goto fail
+cmake -S . -B build\msvc -A x64 -DBUILD_SHARED_LIBS=OFF || goto fail
 cmake --build build\msvc --config Release || goto fail
-cmake -S . -B build\dll -G "Visual Studio 18 2026" -A x64 -DBUILD_SHARED_LIBS=ON || goto fail
+cmake -S . -B build\dll -A x64 -DBUILD_SHARED_LIBS=ON || goto fail
 cmake --build build\dll --config Release --target l2hc_native || goto fail
 set "REV=9033e086dead171a1fa32ca688ec87823e36be7c"
 if not exist build\bluecaster\.git (

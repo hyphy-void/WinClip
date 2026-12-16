@@ -2,6 +2,8 @@
 
 这条构建路线使用微软随 Windows 提供的 WinUSB 和系统音频回环。安装包不含 WinClip 的 SYS、INF 或 CAT，不需要测试签名启动、关闭安全启动或安装信任证书。安装器和用户态程序仍是未签名的本地开发版本，公开分发前还需检查应用签名与依赖许可。
 
+[Code signing policy](../../CODE_SIGNING.md) · [隐私政策](../../PRIVACY.md) · [共享版自动构建与许可核对](../../RELEASING.md#蓝牙共享版滚动测试)
+
 两个用户态版本按 Windows 已配对的蓝牙名称识别型号。`HUAWEI FreeClip` 和 `HUAWEI FreeClip 1` 在界面显示为 **FreeClip 1**，`HUAWEI FreeClip 2` 显示为 **FreeClip 2**。共享版的 Windows 播放设备保留实际蓝牙名称，例如 **HUAWEI FreeClip (L2HC)**。请仅配对一副可识别的耳机，改名后可能无法识别。一代已覆盖名称识别测试，L2HC 2.0 播放和通话仍需实机验证。
 
 ## 蓝牙共享实验版

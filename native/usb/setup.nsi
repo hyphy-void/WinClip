@@ -23,11 +23,14 @@ RequestExecutionLevel admin
 Name "${PRODUCT}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
-VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=2052 "ProductName" "WinClip"
 VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT}安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) 2026 darakcheeff"
 OutFile "${OUTFILE}"
+!ifdef AUDIT_UNINSTALLER
+  !uninstfinalize 'pwsh -NoProfile -NonInteractive -File "${ROOT}\native\usb\check-version.ps1" -Path "%1" -ExportTo "${AUDIT_UNINSTALLER}"' = 0
+!endif
 InstallDir "${DEST}"
 AllowSkipFiles off
 !define MUI_ICON "${ROOT}\native\desktop\winclip.ico"

@@ -1,7 +1,7 @@
 #requires -Version 7.4
 param(
     [Parameter(Mandatory)][string]$OutputDirectory, [switch]$Offline,
-    [Parameter(Mandatory)][hashtable]$UsbIds
+    [Parameter(Mandatory)][hashtable]$UsbIds, [switch]$VerifySources
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -27,11 +27,11 @@ try {
         if ($env:WINCLIP_AUDIO_USB_ID -cne $UsbIds.audio) { throw 'Rust and Python USB IDs differ.' }
         $freeze = "$root\build\usb-freeze-candidate"
     }
-    New-Item -ItemType Directory -Force -Path $freeze | Out-Null
+    $resource = & "$root/native/python-version.ps1" -Name bridge -Directory $freeze
     $ids = Join-Path $freeze 'usb-ids.json'
     $UsbIds | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath $ids
     & $py -m PyInstaller -y --clean --console --onedir --name bridge --collect-binaries usb1 `
-        --add-data "$($ids);." `
+        --version-file $resource --add-data "$($ids);." `
         --exclude-module audio --exclude-module numpy --exclude-module soundcard --exclude-module libusb_package `
         --specpath $freeze --workpath "$freeze/work" --distpath "$freeze/dist" player/bridge.py
     $usb = Join-Path $OutputDirectory 'usb'
@@ -42,7 +42,7 @@ try {
         throw 'Frozen USB device IDs do not match the build configuration.'
     }
     Copy-Item -LiteralPath $driver,$probe -Destination $usb
-    Copy-Item -LiteralPath 'player/LICENSE-BlueCaster.txt','LICENSE','THIRD_PARTY_NOTICES.md' -Destination $OutputDirectory
+    Copy-Item -LiteralPath 'player/LICENSE-BlueCaster.txt','LICENSE','THIRD_PARTY_NOTICES.md','CODE_SIGNING.md','PRIVACY.md' -Destination $OutputDirectory
     $packages = Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File |
         Where-Object {
             $_.Extension -in '.inf','.sys','.cat' -or
@@ -50,8 +50,10 @@ try {
         }
     if ($packages) { throw "Unexpected driver or BlueCaster component in user-mode output: $packages" }
     $env:Path = $oldPath
-    & $py "$PSScriptRoot/usb_notices.py" "$freeze/work/bridge" $OutputDirectory
-    if ($env:WINCLIP_AUDIO_USB_ID) {
+    $noticeArgs = @("$freeze/work/bridge", $OutputDirectory)
+    if ($VerifySources) { $noticeArgs += '--strict' }
+    & $py "$PSScriptRoot/usb_notices.py" @noticeArgs
+    if ($VerifySources) {
         $sourceArgs = @($OutputDirectory, "$freeze/work/bridge/PYZ-00.toc")
         if ($Offline) { $sourceArgs += '--offline' }
         & $py "$PSScriptRoot/usb_sources.py" @sourceArgs

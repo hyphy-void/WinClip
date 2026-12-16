@@ -37,7 +37,27 @@ class NoticeTests(unittest.TestCase):
             self.assertIn("Terms for fixture", stream.getvalue())
             self.assertNotIn("Terms for unused", stream.getvalue())
             self.assertIn("orphan.pyd", str(review))
+            self.assertIn("fixture 1.0", str(review))
             self.assertNotIn(tmp, stream.getvalue() + str(review))
+
+    def test_native_inputs_reject_stale_missing_and_external_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "usb/_internal"
+            folder.mkdir(parents=True)
+            (folder / "stale.dll").touch()
+            (folder / "external.pyd").touch()
+            entries = [
+                ("missing.dll", str(root / "site-packages/missing.dll"), "BINARY"),
+                ("external.pyd", str(root / "external.pyd"), "EXTENSION"),
+            ]
+            (root / "COLLECT-00.toc").write_text(repr((None, entries)), encoding="utf8")
+            review = []
+            with patch.object(sys, "base_prefix", str(root / "python")):
+                lines = usb_notices.native_inputs(root, root, review)
+            for name in ("stale.dll", "missing.dll", "external.pyd"):
+                self.assertIn(name, str(review))
+            self.assertNotIn(tmp, str(lines) + str(review))
 
     def test_missing_license_is_reported(self):
         review = []

@@ -6,6 +6,7 @@ This inventory does not establish redistribution rights or source availability.
 
 import ast
 import hashlib
+import json
 import os
 import platform
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 REVISION = "9033e086dead171a1fa32ca688ec87823e36be7c"
 ROOT = Path(__file__).resolve().parents[2]
 BLUE = ROOT / "build/bluecaster"
+NOTICES = Path(__file__).with_name("usb-notices")
 
 
 def sha256(path):
@@ -62,6 +64,10 @@ def python_notices(work, stream, review):
         [license_file] if license_file else [],
         review,
     )
+    reviewed = {
+        line.partition("#")[0].strip().lower().replace("_", "-")
+        for line in (NOTICES / "reviewed.txt").read_text(encoding="utf8").splitlines()
+    }
     count = 0
     for dist in sorted(metadata.distributions(), key=lambda d: d.name.lower()):
         files = dist.files or []
@@ -69,6 +75,8 @@ def python_notices(work, stream, review):
         if not matched and dist.name.lower() != "pyinstaller":
             continue
         inputs -= matched
+        if f"{dist.name}=={dist.version}".lower().replace("_", "-") not in reviewed:
+            review.append(f"需核实新增或变更的依赖 · {dist.name} {dist.version}")
         notices = [
             Path(f.locate())
             for f in files
@@ -78,7 +86,7 @@ def python_notices(work, stream, review):
         ]
         if not notices and (dist.name.lower(), dist.version) == ("pyserial", "3.5"):
             # The 3.5 wheel omits https://github.com/pyserial/pyserial/blob/v3.5/LICENSE.txt
-            notices = [Path(__file__).with_name("usb-notices") / "pyserial-3.5.txt"]
+            notices = [NOTICES / "pyserial-3.5.txt"]
         label = dist.metadata.get("License-Expression") or dist.metadata.get("License")
         title = f"{dist.name} {dist.version} | https://pypi.org/project/{dist.name}/{dist.version}/"
         collect(
@@ -91,6 +99,46 @@ def python_notices(work, stream, review):
     for path in sorted(inputs):
         review.append(f"未能匹配 Python 包记录 · {path.name}")
     return count
+
+
+def native_inputs(work, payload, review):
+    """Check shipped DLLs against the freeze, including interpreter runtime files."""
+    folder = payload / "usb/_internal"
+    toc = ast.literal_eval((work / "COLLECT-00.toc").read_text(encoding="utf8"))
+    expected = {}
+    for name, src, kind in toc[-1]:
+        if kind in {"BINARY", "EXTENSION"}:
+            expected[Path(name)] = Path(src)
+    shipped = {
+        path.relative_to(folder)
+        for path in folder.rglob("*")
+        if path.suffix.lower() in {".dll", ".pyd"}
+    }
+    for name in sorted(shipped.symmetric_difference(expected)):
+        review.append(f"原生文件与冻结清单不一致 · {name.as_posix()}")
+
+    base = Path(sys.base_prefix)
+    providers = {}
+    # A local Conda environment can supply additional DLLs. Record package
+    # declarations without exporting absolute paths or private channel URLs.
+    for record in (base / "conda-meta").glob("*.json"):
+        data = json.loads(record.read_text(encoding="utf8"))
+        for file in data.get("files", []):
+            if Path(file).suffix.lower() in {".dll", ".pyd"}:
+                providers[base / file] = (
+                    f"{data['name']} {data['version']} · {data.get('license', 'unknown')}"
+                )
+    lines = []
+    for name, src in sorted(expected.items()):
+        if "site-packages" in src.parts:
+            origin = "Python wheel · Python.txt"
+        elif src.is_relative_to(base):
+            origin = providers.get(src, f"Python {platform.python_version()} runtime")
+        else:
+            origin = "external"
+            review.append(f"解释器目录外的原生文件 · {name.as_posix()}")
+        lines.append(f"{name.as_posix()}  {origin}")
+    return lines
 
 
 def bluecaster_notices(stream, review):
@@ -147,9 +195,10 @@ def bluecaster_notices(stream, review):
         primary = directory / "LICENSE-MIT"
         if not primary.is_file():
             primary = directory / "LICENSE"
-        if "MIT" not in license_id or (
-            " AND " in license_id and "Unicode-3.0" not in license_id
-        ):
+        if license_id not in {
+            "MIT", "MIT OR Apache-2.0", "Apache-2.0 OR MIT", "Unlicense OR MIT",
+            "(MIT OR Apache-2.0) AND Unicode-3.0",
+        }:
             review.append(f"需人工核实许可选项 · {title}")
         files = [primary] if primary.is_file() else []
         if "Unicode-3.0" in license_id:
@@ -159,7 +208,7 @@ def bluecaster_notices(stream, review):
     return len(rows)
 
 
-def main(work, payload):
+def main(work, payload, strict=False):
     notices = payload / "usb-notices"
     notices.mkdir(exist_ok=True)
     review = []
@@ -167,6 +216,8 @@ def main(work, payload):
         packages = python_notices(work, stream, review)
     with (notices / "BlueCaster.txt").open("w", encoding="utf8") as stream:
         crates = bluecaster_notices(stream, review)
+    origins = native_inputs(work, payload, review)
+    (notices / "Runtime.txt").write_text("\n".join(origins) + "\n", encoding="utf8")
     usb = payload / "usb"
     binaries = sorted(
         p
@@ -182,6 +233,7 @@ def main(work, payload):
 此为本地构建清单，分发授权及源码交付仍需核实。
 
 - Python.txt 收录 Python 解释器和 {packages} 个发行包的可用许可，按 PyInstaller 的模块及收集清单匹配，另含 PyInstaller 引导程序条款。
+- Runtime.txt 按冻结清单列出 {len(origins)} 个 DLL 和扩展的来源。Conda 标记是发行包声明，单个库的适用许可还要结合上游文件核对。
 - BlueCaster.txt 对照 [固定版本](https://github.com/SeiyaFunaokaJP/BlueCaster/tree/{REVISION}) 的 bluecaster-driver 目标，包含 {crates} 个 Rust 包及构建依赖。双许可优先附 MIT 原文。[上游说明](https://github.com/SeiyaFunaokaJP/BlueCaster/blob/{REVISION}/THIRD_PARTY_LICENSES.md)指出完整版中的 bluecaster-core.exe 链接了限制商业使用的 BTstack。独立助手目标不含该核心程序和 BTstack。
 - SHA256SUMS.txt 列出 usb 目录中的 {len(binaries)} 个原生文件。安装时另放入的 winclip-usb.exe 及外部安装的 USBip 不在此表内。
 
@@ -200,7 +252,9 @@ def main(work, payload):
     print(
         f"USB notices: {packages} Python distributions, {crates} Rust packages, {len(review)} findings. See usb-notices/Review.md before distribution."
     )
+    if strict and review:
+        raise ValueError(f"USB dependency review required:\n{findings}")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    main(Path(sys.argv[1]), Path(sys.argv[2]), strict="--strict" in sys.argv[3:])

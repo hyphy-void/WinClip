@@ -1,11 +1,12 @@
 #requires -Version 7.4
 param(
     [switch]$Offline, [switch]$PlayerOnly, [switch]$ExperimentalFft,
-    [switch]$UserMode, [switch]$SharedUsb, [switch]$ForDistribution,
+    [switch]$UserMode, [switch]$SharedUsb, [switch]$ForDistribution, [switch]$VerifySources,
     [string]$BluetoothUsbId, [string]$AudioUsbId
 )
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
+if ($VerifySources -and !$SharedUsb) { throw '-VerifySources requires -SharedUsb.' }
 $usbIds = & "$PSScriptRoot/usb-ids.ps1" -SharedUsb:$SharedUsb -ForDistribution:$ForDistribution `
     -BluetoothUsbId $BluetoothUsbId -AudioUsbId $AudioUsbId
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -79,7 +80,8 @@ try {
     Copy-Item "$qt\sbom\qtbase-6.10.2.cdx.json" -Destination "$out\qt-notices"
     if ($UserMode) {
         & "$PSScriptRoot/notices.ps1" -Offline:$Offline -OutputDirectory $out
-        & "$PSScriptRoot/usb.ps1" -OutputDirectory $out -Offline:$Offline -UsbIds $usbIds
+        & "$PSScriptRoot/usb.ps1" -OutputDirectory $out -Offline:$Offline -UsbIds $usbIds `
+            -VerifySources:($ForDistribution -or $VerifySources)
         cmake -S "$root/native/usb" -B "$root/build/usb-session" -A x64
         cmake --build "$root/build/usb-session" --config Release
         ctest --test-dir "$root/build/usb-session" -C Release --output-on-failure
@@ -90,6 +92,9 @@ try {
                 throw 'Install usbip-win2 separately. Do not include usbip.exe in the WinClip payload.'
             }
             $defines+='/DSHARED_USB'
+            $audit = "$root\build\shared-audit\$(Split-Path -Leaf $out)"
+            New-Item -ItemType Directory -Force -Path $audit | Out-Null
+            $defines+="/DAUDIT_UNINSTALLER=$audit\Uninstall.exe"
             $installer="$root\build\WinClip-Shared-Setup.exe"
             if ($ForDistribution) {
                 $defines+="/DSHARED_CANDIDATE=$out"
@@ -97,6 +102,9 @@ try {
             }
         }
         makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" @defines "$root\native\usb\setup.nsi"
+        if ($SharedUsb) {
+            & "$root/native/usb/signing-scope.ps1" -Payload $out -Installer $installer -AuditDirectory $audit
+        }
         Get-Item $installer | Select-Object FullName,Length
     } elseif (!$PlayerOnly) {
         & "$PSScriptRoot/notices.ps1" -Offline:$Offline

@@ -16,9 +16,26 @@
 
 [用户态构建](native/usb/README.md) 使用 Rust 和 Qt，省略 SysVAD 及两个自研内核驱动。它包含 BlueCaster 助手（附 LICENSE-BlueCaster.txt）、由 PyInstaller 冻结的 Python 蓝牙桥、Bumble、libusb1、libusb、pywin32 及其传递依赖，使用 Windows 自带的 WinUSB。固件从本机驱动读取。该构建用于本地验证，公开分发前须另行核对冻结环境、第三方依赖许可、声明与对应源码。
 
-安装目录中的 `usb-notices` 收录冻结包的 Python 许可文本、BlueCaster 独立助手的 Rust 依赖许可、原生文件 SHA-256 清单和 `Review.md`。清单按本次构建生成，未完成的人工核对和对应源码交付事项见该文件。
+安装目录中的 `usb-notices` 收录冻结包的 Python 许可文本、BlueCaster 独立助手的 Rust 依赖许可、原生文件 SHA-256、运行库来源和 `Review.md`。核对时以当次构建为准。所有上游 EXE、DLL 和 PYD 均排除在 WinClip 独立签名范围之外，详见 [Code signing policy](CODE_SIGNING.md)。
 
 蓝牙共享版使用独立安装的 [usbip-win2 客户端](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)。客户端和虚拟总线驱动不随 WinClip 打包。缺少时，安装器会从上游下载并验证原版安装程序，USBip 可以独立卸载。USB/IP 服务端按 [USB/IP 协议](https://docs.kernel.org/usb/usbip_protocol.html) 实现，仅在本机回环地址工作。
+
+### 蓝牙共享版许可核对
+
+2026-12-16 检查了 0.1.1 私测构建的 PyInstaller 清单、wheel 许可、BlueCaster 目标依赖图和原生库来源。下面的记录供复核，不能用来证明另一份候选包已满足全部分发条件。
+
+| 范围 | 核对结果和交付方式 |
+| --- | --- |
+| BlueCaster 助手 | 只从 [9033e08](https://github.com/SeiyaFunaokaJP/BlueCaster/tree/9033e086dead171a1fa32ca688ec87823e36be7c) 的 `bluecaster-driver` 目标构建，选择 MIT，保留上游产品信息、许可和版权。目标图含构建依赖共 67 个 Rust 包，`unicode-ident` 另含 Unicode-3.0。不得改为分发含 BTstack 的完整发行包或 `bluecaster-core.exe`。 |
+| Python 与桥接程序 | CPython 采用 PSF 许可及附带的第三方声明。PyInstaller 6.22.3 的未修改引导程序按 [Bootloader Exception](https://pyinstaller.org/en/stable/license.html) 随本项目程序组合交付。`Python.txt` 保留相应条款。 |
+| Python 依赖 | [核对版本](https://github.com/hyphy-void/WinClip/blob/main/native/rust/usb-notices/reviewed.txt)包括 Bumble（Apache-2.0）、cffi（MIT-0）、platformdirs 和 pyee（MIT）、pySerial、pyserial-asyncio、PyUSB 和 websockets（BSD-3-Clause）、typing_extensions（PSF-2.0）。pywin32 按子组件保留各自许可。pySerial 3.5 的 wheel 缺失原文，使用仓库保留的上游许可。 |
+| cryptography 51.0.1 | 主包采用 Apache-2.0 或 BSD-3-Clause。此次 Windows wheel 的两个 CycloneDX 清单记录了 OpenSSL 4.1.1 和 40 个 Rust 组件，其中 self_cell 可选 Apache-2.0，另有 LLVM 例外和 Unicode-3.0 条款。保留 wheel 的许可和 SBOM，发布前逐项核对嵌入组件的版权与 NOTICE。 |
+| USB 库 | libusb1 3.4.0 和 libusb 1.0.29 采用 LGPL-2.1-or-later。核对冻结模块和 DLL 后附带源码压缩包。`Python.txt` 内有绑定许可，严格构建还从 libusb 源码提取 `libusb-AUTHORS.txt` 与 `libusb-COPYING.txt`。 |
+| Qt | 沿用上方 Qt Base 的动态链接和 LGPLv3 交付方式。保留插件许可、SBOM、第三方声明和对应源码。 |
+
+允许为调试对 LGPL 库的修改而进行逆向工程。可退出程序后替换兼容的 Qt DLL、插件或 `usb/_internal/usb1/libusb-1.0.dll`。如需替换冻结的 Python 绑定，可在匹配版本的源码树运行 `setup.cmd`，用 `build\venv\Scripts\python.exe -m pip install --no-deps --force-reinstall <修改后的本地绑定包>` 安装替换版本，再执行 `native\rust\build.ps1 -SharedUsb` 重建私测包。原版源码校验只适用于未改动的上游文件。
+
+**本机运行库差异**　本次 Miniconda 环境另带 bzip2 1.0.8、Expat 2.8.2 和 libffi 3.4.8（MIT）、libmpdec 4.0.1（BSD-2-Clause）、zlib 1.3.2、OpenSSL 3.5.7（Apache-2.0）、XZ 5.8.2 的 liblzma 和 zstd 1.5.7。`Runtime.txt` 记录了发行包级别的许可，不能将 XZ 和 zstd 整包的许可直接套用到单个 DLL。另有微软 UCRT 和 VC 运行库。请勿直接分发本机私测包。发布前须按候选构建的实际来源核对这些文件的许可、附带声明、微软运行库再分发资格及签名计划对系统库的要求。
 
 ## 旧版及开发工具
 

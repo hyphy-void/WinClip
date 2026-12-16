@@ -1,4 +1,5 @@
 bumble==0.0.236
+libusb1==3.4.0
 numpy==2.5.5
 SoundCard==0.4.6
 pywin32==312

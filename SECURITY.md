@@ -2,6 +2,8 @@
 
 适用于 GitHub Release 中的 Windows 11 x64 Rust 桌面版和 FreeClip 2。WinClip 是独立实验项目，未经设备厂商认证。
 
+以下驱动说明针对原版。蓝牙共享版请参阅[共享版使用与恢复](native/usb/README.md)、[Code signing policy](CODE_SIGNING.md) 和[隐私政策](PRIVACY.md)。
+
 **安装器和两个内核驱动尚未签名。** 内核故障可能导致失声、蓝屏或重启。正常的 [Windows 驱动签名策略](https://learn.microsoft.com/windows-hardware/drivers/install/kernel-mode-code-signing-policy--windows-vista-and-later-) 可能阻止安装或在重启后拒绝加载。建议限于可恢复的测试机。安装器不会修改启动配置、导入根证书或自行重启。请保留原厂驱动和可用的备用音频输出。
 
 ## 驱动工作方式

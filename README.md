@@ -73,4 +73,6 @@
 
 📚 [桌面版使用说明](native/rust/README.md) · [驱动与回滚](native/install/README.md) · [构建与发布](RELEASING.md) · [WinUSB 旧版与开发工具](docs/tools.md)
 
+[Code signing policy（代码签名政策）](CODE_SIGNING.md) · [隐私政策](PRIVACY.md)
+
 WinClip 是独立开源项目，与华为无隶属或授权关系。感谢 [L2HC-native-linux](https://github.com/darakcheeff/L2HC-native-linux) 提供 C 编码器。详见 [MIT 许可证](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。

@@ -22,6 +22,27 @@ ctest --test-dir build/msvc -C Release --output-on-failure
 
 推送到 `main` 后，Windows 工作流通过检查才会刷新 [shared-rolling 预发布](https://github.com/hyphy-void/WinClip/releases/tag/shared-rolling)，说明来自 [docs/shared-rolling.md](docs/shared-rolling.md)。工作流检查当前主分支，跳过过期提交。只更新无附件的源码预发布，不改变 Latest。GitHub 自动生成源码压缩包。两项 USB 编号获批并完成候选包验收前，请勿上传私测二进制。
 
+`shared-usb` 在单独的 GitHub 托管 Windows 运行器上用 CPython 3.14 和 VS 2022 构建完整的 NSIS 安装器。PR、主分支、版本标签和手动构建都会执行检查。该任务只读仓库，用 7-Zip 解包核对程序和声明，不安装程序、不连接设备、不调用签名服务，也不上传共享版产物。要在新的工作目录中复现，请安装上述依赖，确保 `7z.exe` 在 PATH 中，在 PowerShell 7.4+ 中执行以下命令。使用 VS 2026 时把生成器改成 `Visual Studio 18 2026`。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:CMAKE_GENERATOR = 'Visual Studio 17 2022'
+$env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
+& tests/usb-ids.ps1
+.\setup.cmd
+& native/rust/build.ps1 -SharedUsb -VerifySources
+& tests/shared-signing.ps1
+```
+
+`-VerifySources` 保持私测编号，同时启用候选构建的严格依赖和源码校验。核对 `build/shared-usb/usb-notices/Review.md`、`Runtime.txt` 和 `build/usb-sources/shared-usb/`。依赖变更时先检查上游许可、声明和源码版本，再更新 [reviewed.txt](native/rust/usb-notices/reviewed.txt)。如果 DLL 清单出现残留文件，请在干净的构建目录中复现。
+
+`build/shared-audit/shared-usb/signing-scope.json` 记录七个自研 EXE 的相对路径与 SHA-256，旁边的 `Uninstall.exe` 是 NSIS 嵌入前导出的副本。候选版使用与候选目录同名的独立审计目录。清单只用于核对当前构建，不能直接作为签名请求。正式接入前按 [Code signing policy](CODE_SIGNING.md) 明确审批人，核实 MFA、[基金会条款](https://signpath.org/terms) 和 [GitHub 构建来源验证](https://docs.signpath.io/trusted-build-systems/github)。获批后才在策略及发布页标注签名服务和证书来源。
+
+实际启用基金会证书后，按[官方条款](https://signpath.org/terms)在签名政策中加入以下署名，并在每次下载页链接该政策。
+
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)
+
 新装测试需覆盖已有兼容 USBip、未安装 USBip、现有安装不完整和下载失败。首次安装 USBip 完成后应返回 3010，提示手动重启。可运行 `build/usb-session/Release/winclip-prerequisite.exe check` 检查现有依赖，0 表示可复用，10 表示未安装。用 `verify <官方安装文件路径>` 单独校验安装程序，不执行安装。
 
 ## 蓝牙共享版的独立验收
