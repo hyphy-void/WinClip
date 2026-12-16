@@ -7,6 +7,9 @@ mod radio;
 mod signal;
 mod tray;
 mod update;
+mod usb;
+
+const USER_MODE: bool = cfg!(feature = "user-mode");
 use anyhow::{Result, ensure};
 use std::{
     io::Write,
@@ -126,25 +129,37 @@ struct Attempt {
     mode: usize,
 }
 impl Attempt {
+    fn compatible(self, next: Self) -> bool {
+        self.generation == next.generation
+            && (self.mode == next.mode || USER_MODE && (self.mode == 48) == (next.mode == 48))
+    }
     fn active(self) -> bool {
-        !STOP.load(SeqCst) && connection().attempt() == Some(self)
+        !STOP.load(SeqCst) && connection().attempt().is_some_and(|a| self.compatible(a))
     }
 }
+#[test]
+fn only_reuse_a_live_usb_stream_at_the_same_sample_rate() {
+    let a = Attempt {
+        generation: 1,
+        mode: 0,
+    };
+    assert_eq!(a.compatible(Attempt { mode: 640, ..a }), USER_MODE);
+    assert!(!a.compatible(Attempt { mode: 48, ..a }));
+    assert!(!a.compatible(Attempt { generation: 2, ..a }));
+}
+
+type SendRtp<'a> = dyn FnMut(Vec<u8>) -> Result<usize> + Send + 'a;
+
 fn session(attempt: Attempt, limit: u64) -> Result<()> {
     let mode = attempt.mode;
     let started = Instant::now();
     let hz = if mode == 48 { 48000 } else { 96000 };
     let mut enc = codec::Encoder::new(hz)?;
     write_log(&format!("MDCT={}", enc.name()));
-    let r = radio::Radio::new()?;
-    if limit == 0 {
-        tray::refresh();
-    }
-    radio::advertised(|| {
-        let (mut signal, mtu) = signal::Signal::connect(&r, hz, attempt)?;
+    let mut stream = |mtu: usize, signal: Option<&signal::Signal>, send: &mut SendRtp| {
         log(&format!("START accepted · MTU {mtu}"));
         if !attempt.active() {
-            return signal.finish();
+            return Ok(());
         }
         let mut cap = audio::Capture::new(true)?;
         write_log(&format!(
@@ -154,23 +169,27 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
         HISTORY.lock().unwrap().clear();
         let (mut previous, mut down, mut up) = (0, 0, 0);
         let queued = AtomicUsize::new(0);
+        let backlog = AtomicUsize::new(0);
         let done = AtomicBool::new(false);
-        let mut bitrate = codec::Bitrate::new(mode);
+        let mut current = mode;
+        let mut bitrate = codec::Bitrate::new(current);
         let (mut seq, mut ts, mut frames, mut high, mut nonzero, mut peak, mut late) =
             (0, 0u32, 0u64, 0, 0, 0, 0);
         let result = thread::scope(|scope| -> Result<()> {
             let (tx, rx) = sync_channel::<Vec<u8>>(100);
-            let reader = scope.spawn(|| -> Result<()> {
-                while !done.load(SeqCst) {
-                    signal.receive()?;
-                }
-                Ok(())
+            let reader = signal.map(|signal| {
+                scope.spawn(|| -> Result<()> {
+                    while !done.load(SeqCst) {
+                        signal.receive()?;
+                    }
+                    Ok(())
+                })
             });
-            let radio = &r;
             let q = &queued;
+            let acl = &backlog;
             let writer = scope.spawn(move || -> Result<()> {
                 for packet in rx {
-                    radio.call(3, &packet, 0)?;
+                    acl.store(send(packet)?, SeqCst);
                     q.fetch_sub(1, SeqCst);
                 }
                 Ok(())
@@ -178,7 +197,7 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             let mut deadline = Instant::now() + Duration::from_millis(20);
             let pump = (|| -> Result<()> {
                 while attempt.active() && (limit == 0 || frames < limit) {
-                    if reader.is_finished() || writer.is_finished() {
+                    if reader.as_ref().is_some_and(|r| r.is_finished()) || writer.is_finished() {
                         break;
                     }
                     wait_until(deadline);
@@ -189,6 +208,13 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                     }
                     let drops_before = cap.drops;
                     let pcm = cap.read(hz == 48000)?;
+                    // USB owns the entire adapter. Reuse the link on a
+                    // bitrate-only change and keep timestamps continuous.
+                    let selected = MODE.load(SeqCst);
+                    if USER_MODE && selected != current && (selected == 48) == (current == 48) {
+                        current = selected;
+                        bitrate = codec::Bitrate::new(current);
+                    }
                     let rate = bitrate.rate();
                     let data = enc.encode(pcm, rate)?;
                     for (i, p) in codec::packets(data, mtu, &mut seq, ts)?
@@ -202,7 +228,7 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
                         tx.try_send(p)
                             .map_err(|_| anyhow::anyhow!("sender stopped"))?;
                     }
-                    let pending = queued.load(SeqCst);
+                    let pending = queued.load(SeqCst).max(backlog.load(SeqCst));
                     peak = peak.max(pending);
                     frames += 1;
                     high += i32::from(rate == 960);
@@ -259,9 +285,10 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             STREAMING.store(false, SeqCst);
             drop(tx);
             let sent = writer.join().unwrap();
-            let received = reader.join().unwrap();
+            if let Some(reader) = reader {
+                reader.join().unwrap()?;
+            }
             sent?;
-            received?;
             pump
         });
         log(&format!(
@@ -269,7 +296,24 @@ fn session(attempt: Attempt, limit: u64) -> Result<()> {
             cap.drops
         ));
         drop(cap);
-        result?;
+        result
+    };
+    if USER_MODE {
+        return usb::with_link(hz, attempt, |mtu, link| {
+            stream(mtu, None, &mut |packet| link.send(&packet))
+        });
+    }
+    let r = radio::Radio::new()?;
+    if limit == 0 {
+        tray::refresh();
+    }
+    radio::advertised(|| {
+        let (mut signal, mtu) = signal::Signal::connect(&r, hz, attempt)?;
+        stream(mtu, Some(&signal), &mut |mut packet| {
+            packet.insert(0, 1); // KMDF media slot
+            r.call(3, &packet, 0)?;
+            Ok(0)
+        })?;
         signal.finish()
     })
 }
@@ -277,6 +321,9 @@ fn watch(limit: u64) -> Result<()> {
     let _com = audio::Com::new()?;
     let _lock = tray::mutex(r"Local\L2HC.Native.Session")?
         .ok_or_else(|| anyhow::anyhow!("session busy"))?;
+    if USER_MODE {
+        return usb::watch(limit);
+    }
     let mut repair = audio::repair::AutoRepair::default();
     supervise(
         limit,
@@ -588,6 +635,7 @@ fn online_headset_recovers_after_repeated_errors() {
     assert!(paused());
 }
 #[test]
+#[cfg(not(feature = "user-mode"))]
 fn failed_offline_dial_stops_after_three_attempts() {
     let _guard = SUPERVISOR_TEST.lock().unwrap();
     *connection() = Connection::new();
@@ -617,6 +665,7 @@ fn failed_offline_dial_stops_after_three_attempts() {
 }
 
 #[test]
+#[cfg(not(feature = "user-mode"))]
 fn cancel_invalidates_in_flight_offline_dial() {
     let _guard = SUPERVISOR_TEST.lock().unwrap();
     *connection() = Connection::new();
@@ -701,7 +750,8 @@ fn run() -> Result<()> {
         return codec::probe_avx2();
     }
     match args.first().map(String::as_str) {
-        Some("--update-portable") => update::portable(),
+        Some("--restore") if USER_MODE => usb::maintenance("--restore"),
+        Some("--update-portable") if !USER_MODE => update::portable(),
         Some("--self-test") => {
             let mut encoder = codec::Encoder::configured(48000, false)?;
             encoder.encode(&[0; 2880], 320)?;
@@ -710,7 +760,11 @@ fn run() -> Result<()> {
         Some("--check") => {
             let enabled = !args.iter().any(|a| a == "--no-avx2");
             let _com = audio::Com::new()?;
-            radio::device()?;
+            if USER_MODE {
+                usb::maintenance("--check")?;
+            } else {
+                radio::device()?;
+            }
             let mut c = audio::Capture::new(false)?;
             let mut e = codec::Encoder::configured(96000, enabled)?;
             let mut n = 0;
@@ -730,6 +784,9 @@ fn run() -> Result<()> {
         Some("--test-stream") => {
             connection().request(true);
             watch(1800)
+        }
+        Some("--deploy" | "--remove" | "--update-portable") if USER_MODE => {
+            anyhow::bail!("unsupported user-mode command")
         }
         Some("--deploy" | "--remove") => tray::drivers(&args),
         _ => tray::run(&args),

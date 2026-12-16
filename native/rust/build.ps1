@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft)
+param([switch]$Offline,[switch]$PlayerOnly,[switch]$ExperimentalFft,[switch]$UserMode)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -25,6 +25,12 @@ try {
     $env:L2HC_RC=(Get-Item "$sdk\bin\10.0.26100.0\x64\rc.exe").FullName
     $flags=@('--locked','--release')
     if ($Offline) {$flags+='--offline'}
+    if ($UserMode) {
+        if ($ExperimentalFft) {throw 'Choose one experimental build at a time.'}
+        $flags+=@('--features','user-mode')
+        $out="$root\build\user-mode"
+        $PlayerOnly=$true
+    }
     if ($ExperimentalFft) {
         $flags+=@('--features','fft-mdct')
         $out=Join-Path $out 'experimental-fft'
@@ -49,7 +55,16 @@ try {
     New-Item -ItemType Directory -Force -Path "$out\qt-notices" | Out-Null
     Copy-Item "$PSScriptRoot\qt-notices\*.txt" -Destination "$out\qt-notices"
     Copy-Item "$qt\sbom\qtbase-6.10.2.cdx.json" -Destination "$out\qt-notices"
-    if (!$PlayerOnly) {
+    if ($UserMode) {
+        & "$PSScriptRoot/notices.ps1" -Offline:$Offline -OutputDirectory $out
+        & "$PSScriptRoot/usb.ps1" -OutputDirectory $out -Offline:$Offline
+        cmake -S "$root/native/usb" -B "$root/build/usb-session" -A x64
+        cmake --build "$root/build/usb-session" --config Release
+        ctest --test-dir "$root/build/usb-session" -C Release --output-on-failure
+        $installer="$root\build\WinClip-UserMode-Setup.exe"
+        makensis /V2 "/DVERSION=$version" "/DROOT=$root" "/DOUTFILE=$installer" "$root\native\usb\setup.nsi"
+        Get-Item $installer | Select-Object FullName,Length
+    } elseif (!$PlayerOnly) {
         & "$PSScriptRoot/notices.ps1" -Offline:$Offline
         & $helper check
         Set-Location "$root\native\desktop"

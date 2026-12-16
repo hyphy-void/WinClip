@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import struct
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import mt6639
@@ -229,12 +230,9 @@ class AdaptiveBitrate:
         return self.rate
 
 
-async def stream_audio(conn, proto, ep, info, args):
-    from contextlib import closing
-
-    from audio import Encoder, frames
-
-    rate_mask = 4 if args.rate == 48000 else 16
+@asynccontextmanager
+async def media_stream(proto, ep, info, rate):
+    rate_mask = 4 if rate == 48000 else 16
     if len(info) < 10 or info[6] != 2 or not info[7] & rate_mask or not info[8] & 1:
         raise RuntimeError("Requested format not offered")
     chosen = V2 + bytes([2, rate_mask, 1, info[9]]) + info[10:]
@@ -242,7 +240,7 @@ async def stream_audio(conn, proto, ep, info, args):
         avdtp.MediaType.AUDIO, a2dp.CodecType.NON_A2DP, chosen
     )
     source = proto.add_source(caps, None)
-    with closing(Encoder(args.rate, args.bitrate)) as encoder:
+    async with asyncio.timeout(20):
         stream = await proto.create_stream(source, ep)
         print("SET_CONFIGURATION accepted", chosen.hex())
         await stream.open()
@@ -252,6 +250,24 @@ async def stream_audio(conn, proto, ep, info, args):
             raise RuntimeError("Insufficient MTU")
         await stream.start()
         print("START accepted")
+    yield stream
+    async with asyncio.timeout(5):
+        await stream.stop()
+        await stream.close()
+        print("SUSPEND/CLOSE accepted")
+
+
+async def stream_audio(conn, proto, ep, info, args):
+    from contextlib import AsyncExitStack, closing
+
+    from audio import Encoder, frames
+
+    async with AsyncExitStack() as stack:
+        encoder = stack.enter_context(closing(Encoder(args.rate, args.bitrate)))
+        stream = await stack.enter_async_context(
+            media_stream(proto, ep, info, args.rate)
+        )
+        channel = stream.rtp_channel
         loop = asyncio.get_running_loop()
         print(
             f"PCM {args.rate} Hz 24 bit stereo, {args.bitrate} kbps, {encoder.frame_bytes} bytes/frame"
@@ -393,12 +409,10 @@ async def stream_audio(conn, proto, ep, info, args):
                 )
             ),
         )
-        await stream.stop()
-        await stream.close()
-        print("SUSPEND/CLOSE accepted")
 
 
-async def run(args):
+@asynccontextmanager
+async def connection(address, sync=False):
     config = device.DeviceConfiguration(
         name="L2HC Windows",
         class_of_device=0x20010C,
@@ -417,15 +431,15 @@ async def run(args):
         print("Controller ready")
         try:
             conn = await dev.connect(
-                args.address, transport=core.PhysicalTransport.BR_EDR, timeout=12
+                address, transport=core.PhysicalTransport.BR_EDR, timeout=12
             )
             print("ACL connected")
             try:
                 result = await asyncio.wait_for(negotiate(conn), 25)
-                if args.sync:
+                if sync:
                     path = HOME / "restore.json"
                     record = json.loads(path.read_bytes())
-                    if record["peer"] != args.address:
+                    if record["peer"] != address:
                         raise ValueError("unexpected sync target")
                     record.update(
                         sync=True, radio=str(dev.public_address).removesuffix("/P")
@@ -434,13 +448,18 @@ async def run(args):
                     temp.write_text(json.dumps(record), encoding="utf8")
                     temp.replace(path)
                 print("L2HC offer confirmed", result[2].hex())
-                if args.source != "probe":
-                    await stream_audio(conn, *result, args)
+                yield conn, *result
             finally:
                 if conn.handle in dev.connections:
                     await asyncio.wait_for(conn.disconnect(), 4)
         finally:
             await dev.power_off()
+
+
+async def run(args):
+    async with connection(args.address, args.sync) as link:
+        if args.source != "probe":
+            await stream_audio(*link, args)
 
 
 def options(argv=None):

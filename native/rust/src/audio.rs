@@ -69,9 +69,16 @@ fn endpoint() -> Result<(IMMDeviceEnumerator, IMMDevice)> {
     ))
 }
 pub fn ready() -> Result<()> {
+    if crate::USER_MODE {
+        return mirror::source().map(|_| ());
+    }
     endpoint().map(|_| ())
 }
 pub fn set_level(percent: i32) -> Result<()> {
+    if crate::USER_MODE {
+        mirror::GAIN.lock().unwrap().0 = percent.clamp(0, 100);
+        return Ok(());
+    }
     unsafe {
         let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
         v.SetMasterVolumeLevelScalar(percent.clamp(0, 100) as f32 / 100., std::ptr::null())?;
@@ -79,6 +86,11 @@ pub fn set_level(percent: i32) -> Result<()> {
     Ok(())
 }
 pub fn toggle_mute() -> Result<()> {
+    if crate::USER_MODE {
+        let mut gain = mirror::GAIN.lock().unwrap();
+        gain.1 = !gain.1;
+        return Ok(());
+    }
     unsafe {
         let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
         v.SetMute(!v.GetMute()?.as_bool(), std::ptr::null())?;
@@ -86,6 +98,9 @@ pub fn toggle_mute() -> Result<()> {
     Ok(())
 }
 pub fn volume() -> Result<(i32, bool)> {
+    if crate::USER_MODE {
+        return Ok(*mirror::GAIN.lock().unwrap());
+    }
     unsafe {
         let v: IAudioEndpointVolume = endpoint()?.1.Activate(CLSCTX_ALL, None)?;
         Ok((
@@ -107,7 +122,12 @@ static OUTPUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 pub fn output_name() -> String {
     let s = OUTPUT.lock().unwrap();
     if s.is_empty() {
-        "L2HC Audio".into()
+        if crate::USER_MODE {
+            "默认播放设备"
+        } else {
+            "L2HC Audio"
+        }
+        .into()
     } else {
         s.clone()
     }
@@ -368,7 +388,7 @@ pub struct Capture {
     _route: Option<Route>,
     client: IAudioClient,
     reader: IAudioCaptureClient,
-    vol: IAudioEndpointVolume,
+    vol: Option<IAudioEndpointVolume>,
     buf: VecDeque<f32>,
     pcm: Vec<u8>,
     hold: u32,
@@ -378,36 +398,49 @@ pub struct Capture {
 impl Capture {
     pub fn new(route: bool) -> Result<Self> {
         unsafe {
-            let (en, d) = endpoint()?;
+            let (en, d) = if crate::USER_MODE {
+                mirror::source()?
+            } else {
+                endpoint()?
+            };
             let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-            let vol = d.Activate(CLSCTX_ALL, None)?;
-            let fmt = client.GetMixFormat()?;
-            let f = *fmt;
-            let float = f.wFormatTag == 3
-                || (f.wFormatTag == 65534 && f.cbSize >= 22 && {
-                    let g = (*fmt.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
-                    g == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
+            let vol = if crate::USER_MODE {
+                mirror::initialize(&client)?;
+                None
+            } else {
+                let vol = d.Activate(CLSCTX_ALL, None)?;
+                let fmt = client.GetMixFormat()?;
+                let f = *fmt;
+                let float = f.wFormatTag == 3
+                    || (f.wFormatTag == 65534 && f.cbSize >= 22 && {
+                        let g = (*fmt.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
+                        g == GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
+                    });
+                let valid = float
+                    && f.nSamplesPerSec == 96000
+                    && f.nChannels == 2
+                    && f.wBitsPerSample == 32
+                    && f.nBlockAlign == 8;
+                let init = valid.then(|| {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        800000,
+                        0,
+                        fmt,
+                        None,
+                    )
                 });
-            let valid = float
-                && f.nSamplesPerSec == 96000
-                && f.nChannels == 2
-                && f.wBitsPerSample == 32
-                && f.nBlockAlign == 8;
-            let init = valid.then(|| {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    800000,
-                    0,
-                    fmt,
-                    None,
-                )
-            });
-            CoTaskMemFree(Some(fmt.cast()));
-            init.ok_or_else(|| anyhow::anyhow!("expected float stereo 96 kHz"))??;
+                CoTaskMemFree(Some(fmt.cast()));
+                init.ok_or_else(|| anyhow::anyhow!("expected float stereo 96 kHz"))??;
+                Some(vol)
+            };
             let reader = client.GetService()?;
             client.Start()?;
-            let r = if route {
+            let r = if crate::USER_MODE {
+                *OUTPUT.lock().unwrap() = mirror::name(&d);
+                None
+            } else if route {
                 Some(Route::new(en, &d)?)
             } else {
                 None
@@ -426,6 +459,7 @@ impl Capture {
         }
     }
     pub fn read(&mut self, half: bool) -> Result<&[u8]> {
+        let mut gain = 1.0;
         unsafe {
             while self.reader.GetNextPacketSize()? > 0 {
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);
@@ -444,13 +478,20 @@ impl Capture {
                     self.drops += 1
                 }
             }
-            let muted = self.vol.GetMute()?.as_bool();
-            let level = self.vol.GetMasterVolumeLevelScalar()?;
-            if self._route.is_some() {
-                repair::remember_volume(level, muted);
-            }
-            if muted || level <= 0. {
-                self.hold = 10
+            if let Some(vol) = &self.vol {
+                let muted = vol.GetMute()?.as_bool();
+                let level = vol.GetMasterVolumeLevelScalar()?;
+                if self._route.is_some() {
+                    repair::remember_volume(level, muted);
+                }
+                if muted || level <= 0. {
+                    self.hold = 10
+                }
+            } else {
+                gain = mirror::gain();
+                if gain == 0. {
+                    self.hold = 1;
+                }
             }
         }
         let mut block = [0f32; 2176];
@@ -467,7 +508,9 @@ impl Capture {
         let out = &mut self.pcm;
         out.clear();
         let mut push = |x: f32| {
-            out.extend_from_slice(&((x.clamp(-1., 1.) * 8388607.) as i32).to_le_bytes()[..3])
+            out.extend_from_slice(
+                &(((x * gain).clamp(-1., 1.) * 8388607.) as i32).to_le_bytes()[..3],
+            )
         };
         if half {
             self.tail.copy_from_slice(&block[1920..]);
@@ -491,6 +534,9 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        if crate::USER_MODE {
+            OUTPUT.lock().unwrap().clear();
+        }
         unsafe {
             let _ = self.client.Stop();
         }
@@ -499,6 +545,7 @@ impl Drop for Capture {
 // 96 -> 48 kHz, 129 taps, 22 kHz cutoff, Kaiser beta=8.
 include!("fir.rs");
 
+mod mirror;
 pub(crate) mod recovery;
 pub(crate) mod repair;
 

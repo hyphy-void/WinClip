@@ -212,7 +212,7 @@ pub fn packets(frame: &[u8], mtu: usize, seq: &mut u16, ts: u32) -> Result<Vec<V
         .enumerate()
         .map(|(i, data)| {
             let mut v = Vec::with_capacity(data.len() + 14);
-            v.extend([1, 128, 96]); // KMDF media slot, then RTP
+            v.extend([128, 96]);
             v.extend(seq.to_be_bytes());
             *seq = seq.wrapping_add(1);
             v.extend(ts.to_be_bytes());
@@ -231,9 +231,9 @@ fn all_desktop_formats() {
         assert_eq!(data.len(), kbps as usize * 10 / 8);
         let mut seq = u16::MAX;
         let p = packets(data, 895, &mut seq, u32::MAX).unwrap();
-        assert_eq!(p[0][3..5], [255, 255]);
+        assert_eq!(p[0][..4], [128, 96, 255, 255]);
         assert_eq!(seq, p.len() as u16 - 1);
-        assert!(p.iter().all(|v| v[5..9] == [255; 4] && v.len() <= 896));
+        assert!(p.iter().all(|v| v[4..8] == [255; 4] && v.len() <= 895));
     }
 }
 #[test]
@@ -342,14 +342,14 @@ fn frame() {
         let f = e.encode(&[1; 5760], b).unwrap();
         let p = packets(f, 895, &mut seq, 960).unwrap();
         assert_eq!(p.len(), if b == 960 { 2 } else { 1 });
-        assert_eq!(p[0][13], 1);
+        assert_eq!(p[0][12], 1);
         if b == 960 {
-            assert_eq!(p[1].len(), 614);
-            assert_eq!(p[1][13], 0)
+            assert_eq!(p[1].len(), 613);
+            assert_eq!(p[1][12], 0)
         }
         assert_eq!(
             p.iter()
-                .flat_map(|v| v[14..].iter().copied())
+                .flat_map(|v| v[13..].iter().copied())
                 .collect::<Vec<_>>(),
             f
         )

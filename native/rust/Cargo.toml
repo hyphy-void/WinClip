@@ -6,6 +6,7 @@ license = "MIT"
 
 [features]
 fft-mdct = []
+user-mode = []
 
 [build-dependencies]
 cc = "1"

@@ -1,5 +1,7 @@
 # Windows 用户态 L2HC 路线调查
 
+**2026-12-16 更新**　[用户态桌面版](usb/README.md) 已将独占式 WinUSB 后端接入 Rust 桌面播放器。通过复用系统播放端点和接管目标适配器，可以去掉两个自研内核驱动。下文记录的是先前对「同一适配器共存、独立播放端点」这些额外条件的调查。
+
 2026-12-14，Windows 11 专业版 x64，Build 26300，MediaTek BTHUSB，HUAWEI FreeClip 2。目标是单个适配器、其他蓝牙设备继续由 Windows 管理、Windows 可选播放端点和 96 kHz / 24 bit / 960 kbps 优先自适应。
 
 ## 决策

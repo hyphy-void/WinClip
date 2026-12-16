@@ -2,20 +2,202 @@
 
 import asyncio
 import contextlib
+import io
+import json
+import os
+import struct
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
 import audio
 import bonds
+import bridge
 import launch
 import play
+import usb_session
+
+
+class BridgeTests(unittest.TestCase):
+    def test_installed_task_releases_on_failure_and_can_restore_only(self):
+        import threading
+
+        import win32event as event
+
+        transitions = []
+        workers = []
+
+        def task():
+            name = usb_session.PREFIX
+            lease = event.OpenMutex(0x100000, False, name + "Lease")
+            ready = event.OpenEvent(2, False, name + "Ready")
+            done = event.OpenEvent(2, False, name + "Done")
+            if event.WaitForSingleObject(lease, 0) == event.WAIT_TIMEOUT:
+                transitions.append("assign")
+                event.SetEvent(ready)
+                if event.WaitForSingleObject(lease, 5000) != event.WAIT_OBJECT_0:
+                    return
+            transitions.append("restore")
+            event.SetEvent(done)
+
+        def start(verb):
+            self.assertEqual(verb, "run")
+            workers.append(threading.Thread(target=task))
+            workers[-1].start()
+
+        with (
+            patch.object(usb_session, "PREFIX", f"Local\\WinClip.Test.{os.getpid()}."),
+            patch.object(usb_session, "invoke", side_effect=start),
+            patch.object(launch, "admin") as admin,
+        ):
+            with (
+                self.assertRaisesRegex(RuntimeError, "link lost"),
+                usb_session.session(),
+            ):
+                with (
+                    self.assertRaisesRegex(RuntimeError, "already active"),
+                    usb_session.session(),
+                ):
+                    self.fail("concurrent lease")
+                raise RuntimeError("link lost")
+            workers[-1].join()
+            with usb_session.session(restore_only=True):
+                pass
+            workers[-1].join()
+            admin.assert_not_called()
+        self.assertEqual(transitions, ["assign", "restore", "restore"])
+
+    def setUp(self):
+        self.packets = list(play.media_packets(bytes(1200), 895, 65535, 960))
+        self.src = io.BytesIO(
+            b"".join(struct.pack("<H", len(p)) + p for p in self.packets)
+        )
+        self.dst = io.BytesIO()
+        self.acl = SimpleNamespace(pending=0)
+        self.conn = SimpleNamespace(
+            handle=7,
+            device=SimpleNamespace(
+                connections={7}, host=SimpleNamespace(acl_packet_queue=self.acl)
+            ),
+        )
+        self.stream = Mock(
+            state=play.avdtp.State.STREAMING,
+            rtp_channel=Mock(peer_mtu=895),
+            open=AsyncMock(),
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            close=AsyncMock(),
+        )
+
+    def test_desktop_handshake_and_eof(self):
+        sent = []
+
+        def send(data):
+            self.stream.start.assert_awaited_once()
+            self.assertEqual(self.dst.getvalue()[:2], struct.pack("<H", 895))
+            sent.append(data)
+            self.acl.pending += 3
+
+        self.stream.rtp_channel.write.side_effect = send
+        proto = Mock(create_stream=AsyncMock(return_value=self.stream))
+        info = play.V2 + bytes.fromhex("02140160")
+        link = (self.conn, proto, object(), info)
+        with patch.object(
+            play, "connection", return_value=contextlib.nullcontext(link)
+        ):
+            asyncio.run(bridge.stream_audio("peer", 96000, self.src, self.dst))
+        self.assertEqual(sent, self.packets)
+        self.assertEqual(self.dst.getvalue(), struct.pack("<HHH", 895, 3, 6))
+        self.stream.stop.assert_awaited_once()
+        self.stream.close.assert_awaited_once()
+
+    def test_invalid_packets(self):
+        self.assertIsNone(bridge.read_packet(io.BytesIO(), 895))
+        for data in [b"\x01", self.src.getvalue()[:20]]:
+            with self.assertRaises(EOFError):
+                bridge.read_packet(io.BytesIO(data), 895)
+        for data in [b"\0\0", struct.pack("<H", 896), b"\x0e\0" + bytes(14)]:
+            with self.assertRaises(ValueError):
+                bridge.read_packet(io.BytesIO(data), 895)
+
+    def test_desktop_cancellation_before_connection(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as src:
+            with os.fdopen(writer, "wb"):
+                self.assertTrue(bridge.desktop_present(src))
+            self.assertFalse(bridge.desktop_present(src))
+
+    def test_no_ack_on_link_loss_or_congestion(self):
+        self.conn.device.connections.clear()
+        with self.assertRaisesRegex(RuntimeError, "stream ended"):
+            asyncio.run(bridge.forward(self.conn, self.stream, self.src, self.dst))
+        self.stream.rtp_channel.write.assert_not_called()
+        self.conn.device.connections.add(7)
+        self.acl.pending = 101
+        with self.assertRaisesRegex(RuntimeError, "Congested"):
+            asyncio.run(bridge.forward(self.conn, self.stream, self.src, self.dst))
+        self.assertEqual(self.dst.getvalue(), struct.pack("<HH", 895, 895))
+
+    def test_check_is_read_only_and_restore_is_exclusive(self):
+        with (
+            patch.object(launch, "admin") as admin,
+            patch.object(launch, "preflight") as preflight,
+            patch.object(launch, "restore") as restore,
+            patch.object(sys, "argv", ["bridge.py", "--check"]),
+        ):
+            bridge.main()
+            preflight.assert_called_once()
+            sys.argv[-1] = "--restore"
+            with (
+                launch.exclusive(),
+                self.assertRaisesRegex(RuntimeError, "already running"),
+            ):
+                bridge.main()
+            admin.assert_not_called()
+            restore.assert_not_called()
+
+    def test_failure_after_assignment_restores_original_driver(self):
+        instance = launch.TARGET + "TEST"
+        previous = {"service": "BTHUSB", "inf_name": "test.inf", "description": "test"}
+        record = {
+            "instance_id": instance,
+            "previous": previous,
+            "peer": "peer",
+            "sync": False,
+        }
+        active = {"state": {"kind": "winusb"}}
+        restored = {"state": {"driver": previous, "status": {"started": True}}}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(launch, "HOME", Path(tmp)),
+            patch.object(launch, "RECOVERY", Path(tmp) / "restore.json"),
+            patch.object(launch, "preflight", return_value=record),
+            patch.object(launch, "admin", return_value=0) as admin,
+            patch.object(launch, "read", side_effect=[active, active, restored]),
+            patch.object(
+                launch.subprocess, "run", return_value=Mock(stdout=b"peer  connected")
+            ),
+            patch.object(launch.time, "sleep"),
+        ):
+            with (
+                self.assertRaisesRegex(RuntimeError, "USB lost"),
+                launch.winusb() as peer,
+            ):
+                self.assertEqual(peer, "peer")
+                self.assertEqual(json.loads(launch.RECOVERY.read_bytes()), record)
+                raise RuntimeError("USB lost")
+            self.assertFalse(launch.RECOVERY.exists())
+            self.assertEqual(admin.call_count, 2)
+            admin.assert_called_with(
+                "restore", instance, "--previous", "@" + str(launch.RECOVERY)
+            )
 
 
 class PlayerTests(unittest.TestCase):
