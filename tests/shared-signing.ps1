@@ -1,11 +1,22 @@
 #requires -Version 7.4
-# Run after -SharedUsb -VerifySources. No installation, signing, or device access.
+# Run after -VerifySources or -ForDistribution. Never execute the installer.
+param(
+    [string]$DistributionPayload,
+    [string]$BluetoothUsbId,
+    [string]$AudioUsbId
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path "$PSScriptRoot/..").Path
-$payload = "$root/build/shared-usb"
-$audit = "$root/build/shared-audit/shared-usb"
-$setup = "$root/build/WinClip-Shared-Setup.exe"
+$expectedIds = & "$root/native/rust/usb-ids.ps1" -SharedUsb -ForDistribution:([bool]$DistributionPayload) `
+    -BluetoothUsbId $BluetoothUsbId -AudioUsbId $AudioUsbId
+$payload = $DistributionPayload ? $DistributionPayload : "$root/build/shared-usb"
+$audit = "$root/build/shared-audit/$(Split-Path -Leaf $payload)"
+$name = $DistributionPayload ? 'WinClip-UserMode-Candidate-Setup.exe' : 'WinClip-UserMode-Setup.exe'
+$setup = "$root/build/$name"
+if ((Get-Item -LiteralPath $setup).VersionInfo.FileDescription -cne 'WinClip 用户态版本安装程序') {
+    throw 'Default installer must be the WinClip user-mode build.'
+}
 $report = Get-Content -Raw -LiteralPath "$audit/signing-scope.json" | ConvertFrom-Json
 $expected = [ordered]@{
     'WinClip.exe' = "$payload/WinClip.exe"
@@ -14,7 +25,7 @@ $expected = [ordered]@{
     'usb/winclip-usb.exe' = "$root/build/usb-session/Release/winclip-usb.exe"
     'winclip-prerequisite.exe' = "$root/build/usb-session/Release/winclip-prerequisite.exe"
     'Uninstall.exe' = "$audit/Uninstall.exe"
-    'WinClip-Shared-Setup.exe' = $setup
+    $name = $setup
 }
 if ($report.product -cne 'WinClip' -or $report.mode -cne 'audit-only' -or
     $report.version -cne (& "$root/native/version.ps1") -or
@@ -27,7 +38,7 @@ foreach ($file in $report.files) {
     }
 }
 $ids = Get-Content -Raw -LiteralPath "$payload/usb/_internal/usb-ids.json" | ConvertFrom-Json
-if ($ids.bluetooth -cne '1209:0001' -or $ids.audio -cne '1209:0002') { throw 'Expected private test IDs' }
+if ($ids.bluetooth -cne $expectedIds.bluetooth -or $ids.audio -cne $expectedIds.audio) { throw 'Unexpected USB IDs' }
 
 # Inspect the archive without invoking the elevated installer.
 $temp = [IO.Directory]::CreateTempSubdirectory('winclip-signing-')
@@ -38,12 +49,12 @@ try {
     $executables = Get-ChildItem -LiteralPath $extracted -Recurse -File -Filter '*.exe'
     if ($executables.Count -ne $expected.Count) { throw 'Unexpected installer executable count' }
     foreach ($file in $report.files) {
-        if ($file.path -eq 'WinClip-Shared-Setup.exe') { continue }
+        if ($file.path -eq $name) { continue }
         if ((Get-FileHash -LiteralPath "$extracted/$($file.path)").Hash -cne $file.sha256) {
             throw "Wrong embedded executable: $($file.path)"
         }
     }
-    foreach ($name in 'CODE_SIGNING.md','PRIVACY.md','THIRD_PARTY_NOTICES.md','usb-notices/Runtime.txt',
+    foreach ($name in 'usb/_internal/usb-ids.json','CODE_SIGNING.md','PRIVACY.md','THIRD_PARTY_NOTICES.md','usb-notices/Runtime.txt',
         'usb-notices/libusb-COPYING.txt','usb-notices/libusb-AUTHORS.txt','usb-notices/Python.txt',
         'usb-notices/BlueCaster.txt','qt-notices/ThirdParty.txt','Rust-LICENSES.txt','usb/bluecaster-driver.exe') {
         if (!(Get-Item -LiteralPath "$extracted/$name").Length -or
@@ -79,4 +90,4 @@ try {
         Remove-Item -LiteralPath $temp.FullName -Recurse -Force
     }
 }
-Write-Host 'Private IDs, signing scope, hashes, notices and rejection cases passed.'
+Write-Host 'USB IDs, signing scope, hashes, notices and rejection cases passed.'

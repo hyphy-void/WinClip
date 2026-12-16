@@ -59,6 +59,7 @@ const WINDOWS_DOWN: u16 = 0xfffe;
 const MEDIA_LOST: u16 = u16::MAX;
 const END_MEDIA: u16 = 0;
 const DISCONNECT: u16 = 3;
+const CANCEL_START: u16 = 4;
 // Only shared RTP acknowledgments carry these flags. Handshake words and
 // terminal status codes use the entire word.
 pub const VOICE: usize = 0x100;
@@ -87,6 +88,7 @@ impl std::error::Error for MediaLost {}
 enum Phase {
     Idle,
     Starting,
+    Cancelling,
     Playing(usize),
     Stopping,
     Failed,
@@ -95,6 +97,12 @@ impl Phase {
     fn reply(&mut self, word: u16) -> Result<()> {
         let before = *self;
         *self = match (before, word) {
+            // CANCEL can cross either the terminal START reply or the MTU.
+            // Only the latter is followed by a separate SUSPEND reply.
+            (Self::Cancelling, WINDOWS_DOWN | MEDIA_LOST) if SHARED_USB => Self::Idle,
+            (Self::Cancelling, mtu) if SHARED_USB && (14..REQUEST_WINDOWS).contains(&mtu) => {
+                Self::Stopping
+            }
             (Self::Starting | Self::Playing(_) | Self::Stopping, WINDOWS_DOWN) if SHARED_USB => {
                 *self = Self::Idle;
                 anyhow::bail!(WindowsDown)
@@ -243,10 +251,22 @@ impl Engine {
         }
         let start = Instant::now();
         let mtu = loop {
-            // On a warm start consume the pending MTU even after cancellation,
-            // so the following STOP cannot be mistaken for an RTP packet.
-            if STOP.load(SeqCst) || (!attempt.active() && !connection().resident) {
+            if STOP.load(SeqCst) {
                 return Ok(());
+            }
+            if link.phase == Phase::Starting && !attempt.active() {
+                let mut state = connection();
+                if !state.resident {
+                    return Ok(());
+                }
+                if !state.requested {
+                    // Ignore a late Windows connection until a stable offline
+                    // sample re-arms follow. Never disconnect a call on cancel.
+                    state.online = Some(true);
+                    drop(state);
+                    link.phase = Phase::Cancelling;
+                    link.output.write_all(&CANCEL_START.to_le_bytes())?;
+                }
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(120),
@@ -261,10 +281,7 @@ impl Engine {
                         let state = connection();
                         !state.resident || state.dialing
                     };
-                    if dial
-                        && attempt.active()
-                        && let Err(e) = audio::calls::connect_shared()
-                    {
+                    if dial && let Err(e) = audio::calls::connect_shared(|| attempt.active()) {
                         write_log(&format!("Windows headset connect: {e:#}"));
                     }
                 }
@@ -277,6 +294,13 @@ impl Engine {
                         state.dialing = false;
                     }
                     link.phase.reply(word)?;
+                    if link.phase == Phase::Stopping {
+                        link.receive(Duration::from_secs(30))?;
+                        return Ok(());
+                    }
+                    if link.phase == Phase::Idle {
+                        return Ok(());
+                    }
                     break usize::from(word);
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -289,13 +313,15 @@ impl Engine {
             state.online = Some(true);
             state.dialing = false;
         }
-        let result = stream(mtu, link);
+        let cancelled = !attempt.active();
+        let result = if cancelled { Ok(()) } else { stream(mtu, link) };
         // Capture has already been dropped here.
         if SHARED_USB && matches!(link.phase, Phase::Playing(_)) {
             link.phase = Phase::Stopping;
             let command = {
                 let state = connection();
-                if !state.requested && state.calls == Calls::Off && !STOP.load(SeqCst) {
+                if !cancelled && !state.requested && state.calls == Calls::Off && !STOP.load(SeqCst)
+                {
                     DISCONNECT
                 } else {
                     END_MEDIA
@@ -314,13 +340,38 @@ impl Engine {
         write_log("Waiting for Windows Bluetooth restoration");
         let status = self.child.wait()?;
         self.reader.join().unwrap();
-        ensure!(
-            !home().join("restore.json").try_exists()?,
-            "蓝牙尚未恢复，请运行 WinClip.exe --restore"
-        );
+        let record = home().join("restore.json");
+        // The task still releases WinUSB if the bridge dies. Its missing
+        // final verification must not leave the next launch blocked.
+        finish_restore(&record, || {
+            ensure!(SHARED_USB, "蓝牙尚未恢复，请运行 WinClip.exe --restore");
+            maintenance("--restore")
+        })?;
         ensure!(status.success(), "WinUSB session failed: {status}");
         Ok(())
     }
+}
+
+fn finish_restore(record: &std::path::Path, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+    if record.try_exists()? {
+        restore()?;
+        ensure!(!record.try_exists()?, "原厂蓝牙驱动尚未确认");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_recover_an_unfinished_session() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("WinClip-restore-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let record = dir.join("restore.json");
+    finish_restore(&record, || panic!("clean exit must not start a helper"))?;
+    std::fs::write(&record, b"pending")?;
+    assert!(finish_restore(&record, || Ok(())).is_err());
+    assert!(finish_restore(&record, || anyhow::bail!("offline")).is_err());
+    finish_restore(&record, || Ok(std::fs::remove_file(&record)?))?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }
 
 fn release(engine: &mut Option<Engine>) -> Result<()> {
@@ -459,6 +510,16 @@ impl BluetoothFollow {
         true
     }
 
+    fn interval(&self, state: &Connection) -> Duration {
+        // Confirm a new connection promptly, but keep the full offline
+        // debounce before re-arming a cancelled or failed connection.
+        if matches!(self.last, Some((_, true))) && state.online != Some(true) && can_follow(state) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
     fn poll(&mut self) {
         let (enabled, resident) = {
             let state = connection();
@@ -518,7 +579,7 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
     while !STOP.load(SeqCst) {
         if SHARED_USB && Instant::now() >= next_poll {
             follow.poll();
-            next_poll = Instant::now() + Duration::from_secs(1);
+            next_poll = Instant::now() + follow.interval(&connection());
         }
         let (restore, switching, attempt) = {
             let mut state = connection();
@@ -531,6 +592,9 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
                 attempt,
             )
         };
+        if STOP.load(SeqCst) {
+            break;
+        }
         if restore {
             let result = if engine.is_some() {
                 release(&mut engine)
@@ -606,7 +670,8 @@ pub fn watch(limit: u64, cycles: u32, idle: u64, alternate: bool) -> Result<()> 
         };
         if let Err(e) = result {
             write_log(&format!("WinUSB: {e:#}"));
-            if !connection().resident && home().join("restore.json").exists() {
+            if !STOP.load(SeqCst) && !connection().resident && home().join("restore.json").exists()
+            {
                 tray::warning("Windows 蓝牙尚未恢复。请运行 WinClip.exe --restore。");
             }
         }
@@ -630,6 +695,29 @@ fn check_windows_follow() -> Result<()> {
     follow.poll();
     assert_eq!(connection().requested, connected == Some(true) && !mic);
     Ok(())
+}
+
+#[cfg(feature = "shared-usb")]
+#[test]
+fn fast_confirmation_only_for_a_new_online_sample() {
+    let mut state = Connection::new();
+    let mut follow = BluetoothFollow::default();
+    let up = Some((7, true));
+    let down = Some((7, false));
+    let idle = Duration::from_secs(1);
+    assert_eq!(follow.interval(&state), idle);
+    assert!(!follow.sample(&mut state, up));
+    assert_eq!(follow.interval(&state), Duration::from_millis(200));
+    assert!(!follow.sample(&mut state, None));
+    assert_eq!(follow.interval(&state), idle);
+    assert!(!follow.sample(&mut state, up));
+    assert!(follow.sample(&mut state, up));
+    state.request(false);
+    assert_eq!(follow.interval(&state), idle);
+    assert!(!follow.sample(&mut state, down));
+    assert_eq!(follow.interval(&state), idle);
+    assert!(!follow.sample(&mut state, up));
+    assert!(!state.requested);
 }
 
 #[cfg(feature = "shared-usb")]
@@ -709,6 +797,22 @@ fn windows_disconnect_waits_for_a_new_link_on_the_same_radio() {
         assert!(follow.sample(&mut state, Some((7, true))));
         assert!(state.resident && state.requested && !state.dialing);
     }
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+fn cancelled_start_consumes_exactly_one_terminal_reply() {
+    for word in [WINDOWS_DOWN, MEDIA_LOST] {
+        let mut phase = Phase::Cancelling;
+        phase.reply(word).unwrap();
+        assert_eq!(phase, Phase::Idle);
+    }
+    let mut phase = Phase::Cancelling;
+    phase.reply(895).unwrap();
+    assert_eq!(phase, Phase::Stopping);
+    phase.reply(END_MEDIA).unwrap();
+    assert_eq!(phase, Phase::Idle);
+    assert!(Phase::Cancelling.reply(END_MEDIA).is_err());
 }
 
 #[test]

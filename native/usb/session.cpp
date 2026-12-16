@@ -40,6 +40,59 @@ void check(BOOL ok, const char *message) {
 }
 bool equal(const wstring &a, const wstring &b) { return !_wcsicmp(a.c_str(), b.c_str()); }
 
+// The MT6639 OEM INF includes bth.inf's BthLEExtendedAdvertisingOptIn.HW.
+// Generic BTHUSB omits it and uses legacy advertising, rejected by this
+// controller (LE Set Advertising Enable returns Invalid Parameters).
+// Only change the virtual adapter. Never take a registry path from a client.
+#ifdef WINCLIP_HCI_ID
+constexpr wchar_t hciParameters[] = LR"(SYSTEM\CurrentControlSet\Enum\USB\)" WINCLIP_HCI_ID
+                                    LR"(\WinClipHCI01\Device Parameters)";
+constexpr wchar_t features[] = L"1a75888d-6e63-4978-b88e-b92747df5e8c";
+constexpr wchar_t advertising[] = L"LEExtendedAdvertisingOptIn";
+constexpr wchar_t owned[] = L"WinClipAddedExtendedAdvertising";
+
+void advertisingPreference(HKEY key, bool remove) {
+    DWORD value = 0, size = sizeof(value);
+    const auto status = RegGetValueW(key, nullptr, advertising, RRF_RT_REG_DWORD,
+                                     nullptr, &value, &size);
+    if (remove) {
+        DWORD marker = 0;
+        size = sizeof(marker);
+        if (RegGetValueW(key, nullptr, owned, RRF_RT_REG_DWORD, nullptr, &marker, &size)
+                == ERROR_SUCCESS && marker == 1) {
+            if (status == ERROR_SUCCESS && value == 1 &&
+                RegDeleteValueW(key, advertising) != ERROR_SUCCESS) return;
+            RegDeleteValueW(key, owned);
+        }
+    } else if (status == ERROR_FILE_NOT_FOUND) {
+        const DWORD one = 1;
+        const auto data = reinterpret_cast<const BYTE *>(&one);
+        // Never leave a setting behind without a record that we added it.
+        if (RegSetValueExW(key, owned, 0, REG_DWORD, data, sizeof(one)) == ERROR_SUCCESS &&
+            RegSetValueExW(key, advertising, 0, REG_DWORD, data, sizeof(one)) != ERROR_SUCCESS)
+            RegDeleteValueW(key, owned);
+    }
+}
+
+void configureAdvertising(bool remove = false) {
+    HKEY params{}, key{};
+    // The first USB/IP attach creates this device key. Do not manufacture
+    // a phantom PnP instance, and do not block driver recovery on a BLE error.
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, hciParameters, 0,
+                      remove ? KEY_READ : KEY_READ | KEY_CREATE_SUB_KEY, &params) != ERROR_SUCCESS) return;
+    constexpr REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    const auto opened = remove ? RegOpenKeyExW(params, features, 0, access, &key)
+        : RegCreateKeyExW(params, features, 0, nullptr, 0, access, nullptr, &key, nullptr);
+    RegCloseKey(params);
+    if (opened == ERROR_SUCCESS) {
+        advertisingPreference(key, remove);
+        RegCloseKey(key);
+    }
+}
+#else
+void configureAdvertising(bool = false) {}
+#endif
+
 path directory() {
     wchar_t base[MAX_PATH]{};
     require(SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, SHGFP_TYPE_CURRENT, base)),
@@ -145,16 +198,19 @@ bool allowed(const wstring &id) {
         && id.find_first_not_of(L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ&_-.", n)
             == wstring::npos;
 }
-wstring configured(const path &dir) {
-    const auto file = dir / config;
+wstring readRecord(const path &file) {
     protectedPath(file);
     HANDLE raw = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    check(raw != INVALID_HANDLE_VALUE, "Cannot read adapter selection");
+    check(raw != INVALID_HANDLE_VALUE, "Cannot open adapter record");
     Handle h(raw, CloseHandle);
-    char data[MAX_DEVICE_ID_LEN]{};
+    char data[1024]{};
     DWORD n = 0;
-    check(ReadFile(raw, data, sizeof(data), &n, nullptr), "Cannot read adapter selection");
-    const wstring id(data, data + n);
+    check(ReadFile(raw, data, sizeof(data), &n, nullptr), "Cannot read adapter record");
+    require(n < sizeof(data), "Oversize adapter record");
+    return wstring(data, data + n);
+}
+wstring configured(const path &dir) {
+    const auto id = readRecord(dir / config);
     require(allowed(id), "Invalid adapter configuration");
     return id;
 }
@@ -237,6 +293,9 @@ DWORD invoke(const path &dir, const wstring &id, const wchar_t *previous = nullp
 }
 
 void restore(const path &dir, const wstring &id) {
+    // The virtual HCI preference is scoped to this lease, including a
+    // failed startup or an abandoned mutex. Leave OEM settings alone.
+    configureAdvertising(true);
     Adapter current(id);
     if (!current.stock()) {
         require(current.usb() && protectedPath(dir / backup, false, true), "No matching WinUSB session");
@@ -247,8 +306,21 @@ void restore(const path &dir, const wstring &id) {
                 require(invoke(dir, id, backup) == 0, "Cannot restore Bluetooth");
         }
     }
-    Adapter after(id);
-    require(after.stock() && after.started(), "Windows Bluetooth not active");
+    // A running generic Bluetooth service alone doesn't establish that
+    // the original INF and install section have been restored.
+    const bool saved = protectedPath(dir / backup, false, true);
+    const auto expected = saved ? readRecord(dir / backup) : wstring{};
+    for (int attempt = 0; ; ++attempt) {
+        try {
+            const auto actual = Adapter(id).snapshot();
+            require(!saved || (expected.size() == actual.size() && equal(expected, actual)),
+                    "Original Bluetooth driver has not returned");
+            break;
+        } catch (const Error &) {
+            if (attempt >= 19) throw;
+            Sleep(250);
+        }
+    }
     erase(dir / result);
     erase(dir / backup);
 }
@@ -270,6 +342,7 @@ void session(const path &dir) {
                 require(invoke(dir, id) == 0, "Cannot assign WinUSB");
                 Adapter after(id);
                 require(after.usb() && after.started(), "WinUSB not ready");
+                configureAdvertising();
                 check(SetEvent(ready.get()), "Cannot notify player");
                 const auto end = WaitForSingleObject(lease.get(), INFINITE);
                 require(end == WAIT_OBJECT_0 || end == WAIT_ABANDONED, "Player wait failed");
@@ -315,6 +388,42 @@ void configure(const path &dir) {
 }
 
 void validate(const path &dir) {
+#ifdef WINCLIP_HCI_ID
+    // Test against an isolated volatile key, never the live Bluetooth adapter.
+    HKEY scratch{};
+    const auto name = L"Software\\WinClipBleTest-" + std::to_wstring(GetCurrentProcessId());
+    DWORD disposition{};
+    require(RegCreateKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+                            KEY_ALL_ACCESS, nullptr, &scratch, &disposition) == ERROR_SUCCESS
+            && disposition == REG_CREATED_NEW_KEY, "Cannot create BLE test key");
+    auto read = [scratch]() {
+        DWORD value{}, size = sizeof(value);
+        return RegGetValueW(scratch, nullptr, advertising, RRF_RT_REG_DWORD, nullptr,
+                            &value, &size) == ERROR_SUCCESS ? value : MAXDWORD;
+    };
+    advertisingPreference(scratch, false);
+    advertisingPreference(scratch, false);
+    const bool enabled = read() == 1;
+    advertisingPreference(scratch, true);
+    const bool reverted = read() == MAXDWORD;
+    const DWORD zero = 0;
+    advertisingPreference(scratch, false);
+    RegSetValueExW(scratch, advertising, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&zero), sizeof(zero));
+    advertisingPreference(scratch, true);
+    const bool userChangeKept = read() == 0;
+    advertisingPreference(scratch, false);
+    advertisingPreference(scratch, true);
+    const bool preserved = read() == 0;
+    const DWORD one = 1;
+    RegSetValueExW(scratch, advertising, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&one), sizeof(one));
+    advertisingPreference(scratch, false);
+    advertisingPreference(scratch, true);
+    const bool originalKept = read() == 1;
+    RegCloseKey(scratch);
+    RegDeleteKeyW(HKEY_CURRENT_USER, name.c_str());
+    require(enabled && reverted && preserved && originalKept && userChangeKept,
+            "Unexpected BLE opt-in ownership");
+#endif
     require(allowed(target + wstring(L"9&5F03BC&0&0000")) && !allowed(target) &&
             !allowed(target + wstring(L"A\" --other")) && !allowed(target + wstring(L"..\\other")) &&
             !allowed(L"USB\\VID_0489&PID_E110&MI_01\\A"), "Unexpected adapter filter");
@@ -354,6 +463,7 @@ int wmain(int argc, wchar_t **argv) try {
         if (protectedPath(dir / backup, false, true) || protectedPath(dir / result, false, true))
             restore(dir, configured(dir));
         task(dir, RepairTask::Remove);
+        configureAdvertising(true);
         erase(dir / config);
     } else if (command == L"session") {
         session(dir);

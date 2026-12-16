@@ -142,7 +142,6 @@ const SOUND: i32 = 18;
 const CALLS: i32 = 19;
 const END_SHARING: i32 = 20;
 const PROTECTION: i32 = 21;
-const CANDIDATE: bool = option_env!("WINCLIP_AUDIO_USB_ID").is_some();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -539,9 +538,7 @@ impl Dashboard {
         let brand = header.nested(true, 0, 0);
         brand.label("WinClip", "brand");
         brand.label(
-            if SHARED_USB && CANDIDATE {
-                "L2HC · 蓝牙共享候选版"
-            } else if SHARED_USB {
+            if SHARED_USB {
                 "L2HC"
             } else if USER_MODE {
                 "L2HC · 用户态镜像"
@@ -905,7 +902,7 @@ impl Dashboard {
             self.profile.text(if failed {
                 "Windows 蓝牙已连接，请重试 L2HC"
             } else {
-                "WinClip 输出已静音，可在设置中结束共享"
+                "蓝牙共享中，等待耳机重新连接"
             });
         } else if SHARED_USB && !connected && connection().resident {
             let online = connection().online == Some(true);
@@ -951,8 +948,7 @@ impl Dashboard {
                     self.output
                         .text(&format!("独立输出   {}", audio::output_name()));
                 } else if shared_idle {
-                    self.output
-                        .text(&format!("{} 暂停发送", audio::output_name()));
+                    self.output.text("等待 L2HC 连接");
                 } else {
                     self.output.text(compact_status);
                 }

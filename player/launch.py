@@ -103,8 +103,17 @@ def paired():
 
 def restore():
     if usb_session.installed():
-        with usb_session.session(restore_only=True):
-            pass
+        # A crashed bridge releases exclusive() before the scheduled task
+        # has finished recovering the original driver. Never assign again.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                with usb_session.session(restore_only=True):
+                    break
+            except usb_session.SessionBusy:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
         if not RECOVERY.exists():
             return
         verify_restored(json.loads(RECOVERY.read_bytes()))
@@ -141,12 +150,23 @@ def restore():
 
 def verify_restored(record):
     instance = record["instance_id"]
+    previous = record["previous"]
+    fields = ("inf_name", "inf_section", "version", "provider", "class_guid")
     for _ in range(20):
-        state = read("state", instance)["state"]
+        # A PnP re-enumeration can briefly remove the instance entirely.
+        try:
+            state = read("state", instance)["state"]
+        except subprocess.CalledProcessError:
+            state = {}
         driver = state.get("driver") or {}
         if (
-            driver.get("inf_name") == record["previous"]["inf_name"]
+            previous.get("inf_name")
             and driver.get("service") == "BTHUSB"
+            and all(
+                (driver.get(key) or "").casefold() == previous[key].casefold()
+                for key in fields
+                if previous.get(key)
+            )
             and state["status"]["started"]
         ):
             break
@@ -154,19 +174,7 @@ def verify_restored(record):
     else:
         raise RuntimeError("Original driver not active. Retry L2HC.cmd --restore")
     RECOVERY.unlink()
-    print("Restored:", state["driver"]["description"], state["driver"]["inf_name"])
-    for _ in range(12):
-        devices = subprocess.run(
-            [PROBE, "--list"],
-            capture_output=True,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ).stdout
-        if record["peer"].replace(":", "").encode() + b"  connected" in devices:
-            print("FreeClip reconnected to Windows.")
-            return
-        time.sleep(1)
-    print("Windows Bluetooth restored. FreeClip not yet connected.")
+    print("Restored:", driver.get("description", "Bluetooth"), driver["inf_name"])
 
 
 def preflight():
@@ -198,7 +206,7 @@ def portable_session(instance):
 
 
 @contextmanager
-def winusb():
+def winusb(*, settle=True):
     """Caller holds exclusive() through the final OEM driver verification."""
     record = preflight()
     instance = record["instance_id"]
@@ -211,7 +219,8 @@ def winusb():
         with usb_session.session() if installed else portable_session(instance):
             if read("state", instance)["state"]["kind"] != "winusb":
                 raise RuntimeError("WinUSB is not active")
-            time.sleep(1)
+            if settle:
+                time.sleep(1)
             yield record["peer"]
     finally:
         if installed:

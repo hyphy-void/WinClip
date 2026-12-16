@@ -688,11 +688,7 @@ pub fn run(args: &[String]) -> Result<()> {
             update::check(false);
         }
         let bluetooth = drivers.as_ref().map(|_| thread::spawn(radio::monitor));
-        let worker = thread::spawn(|| {
-            if let Err(e) = watch(0) {
-                log(&format!("播放失败 {e}"))
-            }
-        });
+        let worker = thread::spawn(|| watch(0).inspect_err(|e| log(&format!("播放失败 {e}"))));
         let recovery = drivers.as_ref().map(|_| {
             thread::spawn(|| {
                 if let Err(e) = audio::recovery::monitor() {
@@ -710,14 +706,18 @@ pub fn run(args: &[String]) -> Result<()> {
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
         icon(hwnd, NIM_DELETE);
-        worker.join().unwrap();
+        let playback = worker.join().unwrap();
         for monitor in bluetooth.into_iter().chain(recovery) {
             let _ = monitor.join();
         }
         let Some(drivers) = drivers else {
             DestroyWindow(hwnd);
             dashboard::shutdown();
-            return Ok(());
+            if home().join("restore.json").try_exists()? {
+                warning("未能确认原厂蓝牙驱动已恢复。请保留恢复记录并运行 WinClip.exe --restore。");
+                anyhow::bail!("原厂蓝牙驱动尚未确认");
+            }
+            return playback;
         };
         // Qt owns the main thread's COM apartment by this point.
         if let Ok(Err(e)) = thread::spawn(|| {

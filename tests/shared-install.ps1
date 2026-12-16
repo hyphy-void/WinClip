@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = "$env:ProgramW6432\WinClipUSB"
 $Payload = (Resolve-Path -LiteralPath $Payload).Path
 $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinClipUSB'
-if ($entry.DisplayName -notin 'WinClip 蓝牙共享实验版','WinClip 蓝牙共享候选版' -or
+if ($entry.DisplayName -notin 'WinClip 用户态版本','WinClip 用户态候选版' -or
     $entry.InstallLocation -ne $root -or $entry.UninstallString -ne ('"' + $root + '\Uninstall.exe"')) {
     throw 'Unexpected shared USB registration'
 }

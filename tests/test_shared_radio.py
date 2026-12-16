@@ -1,5 +1,6 @@
 """Exercise H4 arbitration without pairing or modifying a Bluetooth device."""
 
+import asyncio
 import struct
 import sys
 import unittest
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
+import play
 from shared_radio import SharedRadio, completion, share
 from windows_media import WindowsMedia
 
@@ -110,6 +112,87 @@ class RadioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.private), 1)
         self.assertFalse(self.radio.windows_links)
 
+    async def test_echo_wait_checks_connection_identifier_command_and_crc(self):
+        manager = MagicMock()
+        manager.next_identifier.return_value = 7
+        conn = MagicMock()
+        conn.device.l2cap_channel_manager = manager
+        original = manager.on_l2cap_echo_response
+        payload = play.tlv(9, play.PROFILE)
+        valid = play.frame(5, 1, payload, 0xF3)
+
+        def send(_, cid, req):
+            for peer, ident, data in [
+                (MagicMock(), 7, valid),
+                (conn, 8, valid),
+                (conn, 7, play.frame(5, 2, payload, 0xF3)),
+                (conn, 7, valid[:-1] + bytes([valid[-1] ^ 1])),
+            ]:
+                manager.on_l2cap_echo_response(
+                    peer, cid, SimpleNamespace(identifier=ident, data=data)
+                )
+
+        manager.send_control_frame.side_effect = send
+        self.assertFalse(await play.exchange_echo(conn, 5, 1, payload, 0.01))
+        self.assertIs(manager.on_l2cap_echo_response, original)
+        manager.send_control_frame.side_effect = lambda peer, cid, req: (
+            manager.on_l2cap_echo_response(
+                peer, cid, SimpleNamespace(identifier=req.identifier, data=valid)
+            )
+        )
+        async with asyncio.timeout(0.5):
+            self.assertTrue(await play.exchange_echo(conn, 5, 1, payload, 3))
+        self.assertIs(manager.on_l2cap_echo_response, original)
+
+    async def test_missing_echo_restores_original_pacing_and_closes_failed_signaling(
+        self,
+    ):
+        conn = MagicMock(handle=7)
+        conn.device.connections = {7: conn}
+        proto = MagicMock()
+        proto.l2cap_channel.state = play.l2cap.ClassicChannel.State.OPEN
+        proto.l2cap_channel.disconnect = AsyncMock()
+        proto.discover_remote_endpoints = AsyncMock(return_value=[])
+        with (
+            patch.object(play.avdtp.Protocol, "connect", AsyncMock(return_value=proto)),
+            patch.object(
+                play,
+                "exchange_echo",
+                AsyncMock(side_effect=[True, False, False, False, False]),
+            ) as echo,
+            self.assertRaisesRegex(RuntimeError, "No L2HC"),
+        ):
+            await play.negotiate_media(conn, responsive=True)
+        self.assertEqual(
+            [(c.args[-1], c.kwargs["responsive"]) for c in echo.await_args_list],
+            [(0.08, True), (0.1, True), (0.06, False), (0.3, False), (0.2, False)],
+        )
+        proto.l2cap_channel.disconnect.assert_awaited_once()
+
+    async def test_shared_start_does_not_wait_for_unrelated_acl_traffic(self):
+        host = MagicMock(pending_command=None)
+        host.acl_packet_queue.max_in_flight = 8
+        host.supports_command.return_value = False
+        media = WindowsMedia(MagicMock(host=host), b"target")
+        transport = MagicMock()
+
+        @asynccontextmanager
+        async def mounted(device):
+            radio = transport.source.set_packet_sink.call_args.args[0]
+            radio.ready.set()
+            yield object()
+
+        with (
+            patch("shared_radio.attach", mounted),
+            patch("shared_radio.BluetoothDevice.enable_voice", return_value=False),
+            patch("shared_radio.BluetoothDevice.close_voice", new_callable=AsyncMock),
+        ):
+            async with (
+                asyncio.timeout(1.5),
+                share(transport, media=media) as (radio, _),
+            ):
+                self.assertFalse(radio.traffic.is_set())
+
     async def test_restore_event_mask_before_windows_initialization(self):
         host = MagicMock(pending_command=None)
         host.acl_packet_queue.max_in_flight = 8
@@ -142,6 +225,38 @@ class RadioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host.acl_packet_queue.max_in_flight, 6)
         self.assertFalse(radio.attached)
         close.assert_awaited_once()
+
+    def test_media_host_leaves_advertising_mode_to_windows(self):
+        from bumble import hci
+        from windows_media import MediaHost
+
+        host = MediaHost()
+        host.local_supported_commands = (1 << 512) - 1
+        self.assertFalse(
+            host.supports_command(
+                hci.HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS_COMMAND
+            )
+        )
+        self.assertFalse(
+            host.supports_command(
+                hci.HCI_LE_READ_MAXIMUM_ADVERTISING_DATA_LENGTH_COMMAND
+            )
+        )
+        self.assertTrue(host.supports_command(hci.HCI_READ_BUFFER_SIZE_COMMAND))
+        self.assertTrue(host.supports_command(hci.HCI_LE_READ_BUFFER_SIZE_COMMAND))
+
+    def test_windows_advertising_and_headset_commands_share_the_queue(self):
+        enable = bytes.fromhex("01 0a 20 01 01")
+        read_rssi = bytes.fromhex("01 05 14 02 33 00")
+        self.radio.windows_command(enable)
+        self.radio.send(read_rssi)
+        self.assertEqual(self.controller, [enable])
+        self.radio.on_packet(completion(0x200A))
+        self.assertEqual(self.controller, [enable, read_rssi])
+        reply = bytes.fromhex("04 0e 07 01 05 14 00 33 00 c0")
+        self.radio.on_packet(reply)
+        self.assertEqual(self.windows, [completion(0x200A)])
+        self.assertEqual(self.private, [reply])
 
 
 class WindowsLinkTests(unittest.IsolatedAsyncioTestCase):
@@ -192,6 +307,28 @@ class WindowsLinkTests(unittest.IsolatedAsyncioTestCase):
         self.radio.on_packet(self.down)
         self.assertEqual(volume.poll(conn, 127, False), 0x8300)
         self.assertEqual(conn.send_l2cap_pdu.call_count, 1)
+
+    def test_volume_recovers_only_from_a_matching_windows_notification(self):
+        acl, volume = self.volume_link()
+        conn = MagicMock()
+        self.assertEqual(volume.poll(conn, None, False), 0x8025)
+        volume.poll(conn, 18, False)
+        with patch("avrcp_volume.time.monotonic", return_value=1e12):
+            self.assertEqual(volume.poll(conn, None, False), 0x8300)
+        change = bytes.fromhex("12 11 0e 0d 48 00 00 19 58 31 00 00 02 0d 1a")
+        self.radio.on_packet(acl(67, b"\x22" + change[1:]))
+        self.assertIsNone(volume.poll(conn, None, False))
+        self.radio.on_packet(acl(67, change))
+        # Reconcile as an initial reading, never as a volume-up gesture.
+        self.assertEqual(volume.poll(conn, None, False), 0x801A)
+        with patch("avrcp_volume.time.monotonic", return_value=1e12):
+            volume.poll(conn, 15, False)
+        self.assertNotEqual(volume.pending[0], 15)
+        late = acl(67, bytes.fromhex("f2 11 0e 09 48 00 00 19 58 50 00 00 01 12"))
+        self.radio.on_packet(late)
+        self.assertIn(late, self.windows)
+        self.assertIsNone(volume.poll(conn, None, False))
+        self.assertIsNotNone(volume.pending)
 
     def test_avrcp_timeout_keeps_windows_in_control(self):
         acl, volume = self.volume_link()

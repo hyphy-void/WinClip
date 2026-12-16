@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$ForDistribution) {
-    if ($BluetoothUsbId -or $AudioUsbId) { throw 'USB IDs require -SharedUsb -ForDistribution.' }
+    if ($BluetoothUsbId -or $AudioUsbId) { throw 'USB IDs require -ForDistribution.' }
     return @{ bluetooth = '1209:0001'; audio = '1209:0002' }
 }
 if (!$SharedUsb) { throw '-ForDistribution requires -SharedUsb.' }

@@ -15,6 +15,10 @@ HELPER = Path(sys.executable).with_name("winclip-usb.exe")
 PREFIX = "Global\\WinClip.USB."
 
 
+class SessionBusy(RuntimeError):
+    """The previous helper may still be restoring an abandoned lease."""
+
+
 def installed():
     return getattr(sys, "frozen", False) and HELPER.is_file()
 
@@ -68,7 +72,7 @@ def session(*, restore_only=False):
             exists = win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS
             stack.callback(handle.Close)
             if exists:
-                raise RuntimeError("USB session already active")
+                raise SessionBusy("USB session already active")
             return handle
 
         sa = permissions()

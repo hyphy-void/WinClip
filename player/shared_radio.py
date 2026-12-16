@@ -291,10 +291,14 @@ async def share(transport, conn=None, *, media=None):
         async with attach(radio.usb) as server:
             await asyncio.wait_for(radio.ready.wait(), timeout=10)
             print("Windows HCI ready")
-            # Give Windows a brief paging window before L2HC occupies the
-            # radio. A second headset may be absent or powered off.
+            # With Windows owning the target link, waiting for unrelated ACL
+            # traffic can hold up the very request that would generate it.
+            # Still give automatic paging a short head start. Keep the full
+            # second-headset window for the standalone, private-link path.
             try:
-                await asyncio.wait_for(radio.traffic.wait(), timeout=3)
+                await asyncio.wait_for(
+                    radio.traffic.wait(), timeout=0.5 if media is not None else 3
+                )
             except TimeoutError:
                 pass
             yield radio, server

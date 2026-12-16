@@ -10,13 +10,15 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 
 pub fn freeclip() -> Result<u64> {
+    wait_for_pairing(|| !crate::STOP.load(crate::SeqCst))
+}
+
+fn wait_for_pairing(active: impl Fn() -> bool) -> Result<u64> {
     // BTHUSB may be started a little before the pairing cache reappears.
     let start = Instant::now();
     loop {
         match radio::freeclip().map(|peer| peer.address) {
-            Err(_)
-                if start.elapsed() < Duration::from_secs(2) && !crate::STOP.load(crate::SeqCst) =>
-            {
+            Err(_) if start.elapsed() < Duration::from_secs(2) && active() => {
                 std::thread::sleep(Duration::from_millis(200));
             }
             result => return result,
@@ -233,16 +235,30 @@ pub fn mic_in_use(peer: u64) -> Result<bool> {
 
 // Ask the paired device's Windows audio driver to reconnect. Never open
 // a capture stream or toggle the service registration.
-pub fn connect_shared() -> Result<()> {
-    let peer = freeclip()?;
-    if radio::connected(peer) == Some(true) {
+pub fn connect_shared(active: impl Fn() -> bool) -> Result<()> {
+    if !active() {
+        return Ok(());
+    }
+    let peer = wait_for_pairing(&active)?;
+    if !active() || radio::connected(peer) == Some(true) {
         return Ok(());
     }
     let en = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    match scan(&en, peer)?.unplugged {
+    let endpoint = scan(&en, peer)?.unplugged;
+    // Enumeration can outlive a Cancel click or automatic Windows reconnect.
+    if !active() || radio::connected(peer) == Some(true) {
+        return Ok(());
+    }
+    match endpoint {
         Some(endpoint) => request_connection(&en, &endpoint),
         None => radio::reconnect_hands_free(peer),
     }
+}
+
+#[test]
+#[cfg(feature = "shared-usb")]
+fn cancelled_dial_skips_windows_device_discovery() {
+    connect_shared(|| false).unwrap();
 }
 
 #[test]
@@ -251,7 +267,7 @@ fn reconnect_shared_headset() {
     let _com = Com::new().unwrap();
     let peer = freeclip().unwrap();
     assert_eq!(radio::connected(peer), Some(false));
-    connect_shared().unwrap();
+    connect_shared(|| true).unwrap();
     for _ in 0..80 {
         if radio::connected(peer) == Some(true) {
             return;

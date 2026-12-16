@@ -5,8 +5,11 @@ controller's ACL backlog after each packet. stdin carries a u16 byte length
 and one RTP packet. Closing stdin releases the adapter, even on desktop exit.
 In --shared --resident mode each session starts with u16 1 (96 kHz) or 2
 (48 kHz). A zero length suspends playback and receives a zero acknowledgment
-after SUSPEND. Length 3 disconnects the headset. Both USB devices stay
-attached until EOF. 0xfffd asks the desktop to request a Windows connection,
+after SUSPEND. Length 3 disconnects the headset. Length 4 cancels START:
+before MTU it gets only the terminal START reply, after MTU it acts as
+SUSPEND. The USB radio stays until
+EOF, while the audio output lasts from START until Bluetooth disconnects.
+0xfffd asks the desktop to request a Windows connection,
 0xfffe reports a real disconnection, and 0xffff a media-only failure.
 In resident packet acknowledgments bits 0..7 report backlog, bit 8 marks
 FreeClip voice, and bit 9 counts a skipped frame on its first fragment.
@@ -21,7 +24,7 @@ import msvcrt
 import struct
 import sys
 import time
-from contextlib import nullcontext, redirect_stdout
+from contextlib import AsyncExitStack, nullcontext, redirect_stdout
 
 import launch
 import mt6639
@@ -37,6 +40,7 @@ REQUEST_WINDOWS = 0xFFFD
 WINDOWS_DOWN = 0xFFFE
 MEDIA_LOST = 0xFFFF
 DISCONNECT = 3
+CANCEL_START = 4
 VOICE = 0x100
 SKIPPED_FRAME = 0x200
 MEDIA_ERRORS = (
@@ -47,11 +51,11 @@ MEDIA_ERRORS = (
 )
 
 
-def pipe_available(src):
+def peek_pipe(src, size=0):
     # Cancellation during process startup or UAC closes the desktop's writer.
     # Check without consuming packets or starting a blocking read before START.
     try:
-        return win32pipe.PeekNamedPipe(msvcrt.get_osfhandle(src.fileno()), 0)[1]
+        return win32pipe.PeekNamedPipe(msvcrt.get_osfhandle(src.fileno()), size)
     except pywintypes.error as error:
         if error.winerror in (
             winerror.ERROR_BROKEN_PIPE,
@@ -62,7 +66,36 @@ def pipe_available(src):
 
 
 def desktop_present(src):
-    return pipe_available(src) is not None
+    return peek_pipe(src) is not None
+
+
+def start_cancelled(src):
+    if src is not sys.stdin.buffer:
+        return False
+    peek = peek_pipe(src, 2)
+    return peek is None or peek[0] == struct.pack("<H", CANCEL_START)
+
+
+async def start_step(src, operation):
+    # A peer can stop responding in DISCOVER, OPEN or START. Give an
+    # in-flight exchange a short grace period, then unwind only that task.
+    # Never cancel a USB attach, a driver operation or the resident radio.
+    if src is not sys.stdin.buffer:
+        return await operation
+    task = asyncio.ensure_future(operation)
+    try:
+        while not task.done():
+            if start_cancelled(src):
+                done, _ = await asyncio.wait({task}, timeout=0.2)
+                if not done:
+                    task.cancel()
+                break
+            await asyncio.wait({task}, timeout=0.05)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def read_word(src):
@@ -75,8 +108,16 @@ def read_word(src):
     return struct.unpack("<H", header)[0]
 
 
-def read_start(src):
-    command = read_word(src)
+def read_start(src, allow_cancel=False):
+    # Do not buffer a following CANCEL or START behind PeekNamedPipe.
+    header = src.read1(2)
+    if len(header) == 1:
+        header += src.read(1)
+        if len(header) != 2:
+            raise EOFError("Truncated packet length")
+    command = int.from_bytes(header, "little") if header else None
+    if allow_cancel and command == CANCEL_START:
+        return CANCEL_START
     if command is None:
         return None
     if command not in (1, 2):
@@ -84,23 +125,32 @@ def read_start(src):
     return 96000 if command == 1 else 48000
 
 
-async def wait_start(src):
+async def wait_start(src, check_link=None, *, failed_start=False):
     # The desktop sends one word only after receiving the previous ACK.
     # Don't leave an executor thread blocked in read() if HCI detaches while
     # idle. With no pending request the desktop may not write again for hours.
-    if src is sys.stdin.buffer:
-        while True:
-            available = pipe_available(src)
-            if available is None:
+    while True:
+        if check_link is not None:
+            await check_link()
+        available = 2
+        if src is sys.stdin.buffer:
+            peek = peek_pipe(src)
+            if peek is None:
                 return None
-            if available >= 2:
-                break
-            if available == 1:
-                # A torn command can remain readable after the desktop exits.
-                # Consume it so the second read observes EOF.
-                return await asyncio.to_thread(read_start, src)
-            await asyncio.sleep(0.05)
-    return read_start(src)
+            available = peek[1]
+            if not available:
+                await asyncio.sleep(0.05)
+                continue
+        # A torn command can remain readable after the desktop exits.
+        if available == 1:
+            rate = await asyncio.to_thread(read_start, src, failed_start)
+        else:
+            rate = read_start(src, failed_start)
+        if rate != CANCEL_START:
+            return rate
+        # The terminal START reply may have crossed CANCEL in the pipe.
+        # It already completed the attempt. Never ACK this word twice.
+        failed_start = False
 
 
 def send_word(dst, value):
@@ -118,8 +168,8 @@ def read_packet(src, mtu, resident=False):
         size = read_word(src)
         if size is None or size < 14:
             raise ValueError("Expected RTP after volume")
-    if resident and size in (0, DISCONNECT):
-        return b"" if size == 0 else bytes([DISCONNECT])
+    if resident and size in (0, DISCONNECT, CANCEL_START):
+        return bytes([DISCONNECT]) if size == DISCONNECT else b""
     if not 14 <= size <= mtu:
         raise ValueError(f"Invalid RTP size {size} for MTU {mtu}")
     packet = src.read(size)
@@ -227,28 +277,51 @@ async def resident_audio(peer, rate, src, dst):
     from virtual_usb import attach
     from windows_media import windows_radio
 
-    async with windows_radio(peer) as radio, attach(UsbAudio()) as endpoint:
+    async with windows_radio(peer) as radio, AsyncExitStack() as audio:
         link = radio.media
         dev = link.device
-        conn = media = None
+        conn = media = endpoint = None
+
+        def cancelled():
+            return start_cancelled(src)
+
+        async def check_link():
+            nonlocal conn, media, endpoint
+            # A suspended stream can sit idle indefinitely. Check the actual
+            # connection object because Windows can reuse a handle on reconnect.
+            if conn is None or dev.connections.get(conn.handle) is not conn:
+                conn = media = None
+                if endpoint is not None:
+                    await audio.aclose()
+                    endpoint = None
+
         while rate:
             reply = MEDIA_LOST
             stage = "link"
+            failed_start = True
             try:
                 current = await link.wait_connected(
-                    lambda: send_word(dst, REQUEST_WINDOWS)
+                    lambda: send_word(dst, REQUEST_WINDOWS), cancelled
                 )
                 if current is not conn or media is None:
+                    fresh = current is not conn
                     conn = current
                     media = None
                     stage = "negotiate"
                     async with asyncio.timeout(25):
-                        result = await conn.cancel_on_disconnection(
-                            play.negotiate_media(conn)
+                        result = await start_step(
+                            src,
+                            conn.cancel_on_disconnection(
+                                play.negotiate_media(conn, responsive=fresh)
+                            ),
                         )
                     media = play.MediaSession(*result)
+                if cancelled():
+                    raise RuntimeError("START cancelled")
                 stage = "stream"
-                stream = await conn.cancel_on_disconnection(media.start(rate))
+                stream = await start_step(
+                    src, conn.cancel_on_disconnection(media.start(rate))
+                )
                 if (
                     dev.connections.get(conn.handle) is not conn
                     or stream.rtp_channel is None
@@ -262,9 +335,14 @@ async def resident_audio(peer, rate, src, dst):
                     f"Resident START failed: {stage} {type(exc).__name__}", flush=True
                 )
             else:
-                reply = await forward(
-                    conn, stream, src, dst, endpoint, resident=True, link=link
-                )
+                if endpoint is None and not cancelled():
+                    endpoint = await audio.enter_async_context(attach(UsbAudio()))
+                # USB enumeration can outlive the Bluetooth connection.
+                if dev.connections.get(conn.handle) is conn and not cancelled():
+                    failed_start = False
+                    reply = await forward(
+                        conn, stream, src, dst, endpoint, resident=True, link=link
+                    )
                 if reply == DISCONNECT:
                     # The physical teardown is also reported to the Windows
                     # controller, including when it races a system disconnect.
@@ -300,14 +378,18 @@ async def resident_audio(peer, rate, src, dst):
                 except MEDIA_ERRORS:
                     if asyncio.current_task().cancelling():
                         raise
+                await play.release_signaling(conn, media.proto)
                 media = None
+            if failed_start and src is sys.stdin.buffer and not desktop_present(src):
+                break
             print(
                 f"Resident STOP Windows ACL sent {radio.windows_packets}, "
                 f"links {len(radio.windows_links)}, disconnects {radio.windows_disconnects}",
                 flush=True,
             )
             send_word(dst, reply)
-            rate = await wait_start(src)
+            # ACK first so the desktop can release WASAPI before USB removal.
+            rate = await wait_start(src, check_link, failed_start=failed_start)
         if media is not None and dev.connections.get(conn.handle) is conn:
             await media.close()
 
@@ -363,10 +445,12 @@ def main():
         src = sys.stdin.buffer
         if not desktop_present(src):
             return
-        with launch.winusb() as peer:
+        with launch.winusb(settle=not args.resident) as peer:
             if not desktop_present(src):
                 return
-            mt6639.start()
+            mt6639.start(wait_ready=args.resident)
+            if not desktop_present(src):
+                return
             if args.resident:
                 asyncio.run(resident_audio(peer, args.rate, src, sys.__stdout__.buffer))
                 return

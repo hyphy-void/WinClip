@@ -24,6 +24,7 @@ class AbsoluteVolume:
         self.local = self.remote = None
         self.level = self.report = self.wanted = self.pending = None
         self.labels = set()
+        self.stale = set()
         self.notification = None
         self.next_send = 0.0
         self.blocked = False
@@ -106,7 +107,11 @@ class AbsoluteVolume:
                 value = p[14]
                 if response == 13:
                     self.notification = None
-                if value != self.level and not self.blocked:
+                # Only a notification registered by Windows can re-establish
+                # the baseline after a failed write. INITIAL keeps the quieter
+                # side and leaves protection muted above its limit.
+                self.blocked = False
+                if value != self.level:
                     kind = INITIAL if self.level is None else CHANGED
                     self.level = value
                     self.report = kind | value
@@ -116,6 +121,9 @@ class AbsoluteVolume:
                         flush=True,
                     )
         elif not outgoing and p[9] == 0x50 and len(p) == 14:
+            if label in self.stale:
+                self.stale.discard(label)
+                return False
             own = self.pending is not None and label == self.pending[0]
             if own:
                 self.pending = None
@@ -133,10 +141,13 @@ class AbsoluteVolume:
         return False
 
     def fail(self):
+        if self.pending:
+            # A late ACK must not confirm a new request or change the level.
+            self.stale.add(self.pending[0])
         self.blocked = True
         self.level = self.wanted = self.pending = None
         self.report = UNAVAILABLE
-        print("AVRCP volume unavailable, using Windows attenuation", flush=True)
+        print("AVRCP volume unavailable, waiting for Windows notification", flush=True)
 
     def resume(self):
         if self.level is not None:
@@ -155,7 +166,12 @@ class AbsoluteVolume:
                 and time.monotonic() >= self.next_send
             ):
                 label = next(
-                    (n for n in reversed(range(16)) if n not in self.labels), None
+                    (
+                        n
+                        for n in reversed(range(16))
+                        if n not in self.labels and n not in self.stale
+                    ),
+                    None,
                 )
                 if label is not None:
                     value, self.wanted = self.wanted, None

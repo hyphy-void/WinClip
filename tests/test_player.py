@@ -6,6 +6,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,7 @@ import audio
 import bonds
 import bridge
 import launch
+import mt6639
 import play
 import usb_session
 
@@ -40,6 +42,47 @@ def setUpModule():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_shared_usb_waits_only_until_controller_is_readable(self):
+        ctx = Mock()
+        device = Mock()
+        busy, ready = Mock(), Mock()
+        ctx.getByVendorIDAndProductID.side_effect = [None, device, device]
+        device.open.side_effect = [busy, ready]
+        busy.claimInterface.side_effect = mt6639.usb1.USBErrorBusy()
+        ready.controlRead.return_value = bytes.fromhex("39660000")
+        ready.interruptRead.return_value = bytes.fromhex("000000011000")
+        with (
+            patch.object(mt6639.usb1, "USBContext") as usb,
+            patch.object(mt6639.time, "sleep") as sleep,
+        ):
+            usb.return_value.__enter__.return_value = ctx
+            mt6639.start(wait_ready=True)
+        self.assertEqual(sleep.call_count, 2)
+        busy.close.assert_called_once()
+        busy.controlWrite.assert_not_called()
+        ready.controlWrite.assert_called_once()
+        ready.close.assert_called_once()
+
+    def test_shared_usb_never_retries_identity_mismatch_or_a_write(self):
+        for mismatch in (True, False):
+            with (
+                self.subTest(mismatch=mismatch),
+                patch.object(mt6639.usb1, "USBContext") as usb,
+            ):
+                device = usb.return_value.__enter__.return_value.getByVendorIDAndProductID.return_value
+                handle = device.open.return_value
+                handle.controlRead.return_value = (
+                    bytes(4) if mismatch else bytes.fromhex("39660000")
+                )
+                handle.controlWrite.side_effect = mt6639.usb1.USBErrorBusy()
+                with self.assertRaises(
+                    RuntimeError if mismatch else mt6639.usb1.USBErrorBusy
+                ):
+                    mt6639.start(wait_ready=True)
+                device.open.assert_called_once()
+                self.assertEqual(handle.controlWrite.call_count, int(not mismatch))
+                handle.close.assert_called_once()
+
     @patch.object(launch.subprocess, "check_output")
     def test_freeclip_generations(self, probe):
         for name in (b"HUAWEI FreeClip", b"Huawei FreeClip 1", b"HUAWEI FREECLIP 2"):
@@ -273,6 +316,72 @@ class BridgeTests(unittest.TestCase):
                 bridge.main()
             admin.assert_not_called()
             restore.assert_not_called()
+
+    def test_crashed_bridge_waits_for_the_old_task_without_taking_over(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(launch, "RECOVERY", Path(tmp) / "restore.json"),
+            patch.object(usb_session, "installed", return_value=True),
+            patch.object(
+                usb_session,
+                "session",
+                side_effect=[
+                    usb_session.SessionBusy(),
+                    contextlib.nullcontext(),
+                ],
+            ) as session,
+            patch.object(launch, "verify_restored") as verify,
+            patch.object(launch.time, "sleep"),
+        ):
+            launch.RECOVERY.write_text("{}")
+            launch.restore()
+            self.assertEqual(session.call_count, 2)
+            self.assertTrue(
+                all(c.kwargs == {"restore_only": True} for c in session.call_args_list)
+            )
+            verify.assert_called_once_with({})
+
+    def test_exit_only_accepts_the_original_running_driver_and_stops_there(self):
+        previous = {
+            "service": "BTHUSB",
+            "inf_name": "oem9.inf",
+            "inf_section": "Vendor.NT",
+            "version": "1.2",
+            "provider": "Vendor",
+            "description": "Bluetooth",
+        }
+        record = {
+            "instance_id": launch.TARGET + "TEST",
+            "previous": previous,
+            "peer": "test",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(launch, "RECOVERY", Path(tmp) / "restore.json"),
+            patch.object(launch, "read") as read,
+            patch.object(launch.subprocess, "run") as probe,
+            patch.object(launch.time, "sleep"),
+        ):
+            launch.RECOVERY.touch()
+            for key in ("service", "inf_name", "inf_section", "provider", "version"):
+                with self.subTest(key=key):
+                    read.return_value = {
+                        "state": {
+                            "driver": previous | {key: "other"},
+                            "status": {"started": True},
+                        }
+                    }
+                    with self.assertRaises(RuntimeError):
+                        launch.verify_restored(record)
+                    self.assertTrue(launch.RECOVERY.exists())
+            read.side_effect = [
+                subprocess.CalledProcessError(1, "state"),
+                {"state": {"status": {"started": False}}},
+                {"state": {"driver": previous, "status": {"started": True}}},
+            ]
+            launch.verify_restored(record)
+            self.assertFalse(launch.RECOVERY.exists())
+            probe.assert_not_called()
 
     def test_failure_after_assignment_restores_original_driver(self):
         instance = launch.TARGET + "TEST"

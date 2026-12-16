@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [features]
+default = ["shared-usb"]
 fft-mdct = []
 user-mode = []
 shared-usb = ["user-mode"]

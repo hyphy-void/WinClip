@@ -64,52 +64,72 @@ def wmt(h, op, flag, body):
     raise TimeoutError("no WMT response")
 
 
-def start():
-    with usb1.USBContext() as ctx:
-        device = ctx.getByVendorIDAndProductID(0x0489, 0xE110)
-        if not device:
-            raise RuntimeError("No 0489:E110 adapter")
-        with contextlib.closing(device.open()) as h:
-            h.claimInterface(0)
-            if h.controlRead(
-                0xC0, 0x63, 0x7001, 0x0200, 4, timeout=1000
-            ) != bytes.fromhex("39660000"):
-                raise RuntimeError("Expected MT6639")
-            h.controlWrite(0x20, 0, 0, 0, bytes.fromhex("011000"), timeout=1000)
-            reply = h.interruptRead(0x81, 64, timeout=2000)
-            if reply[3:6] == bytes.fromhex("011000"):
-                return
-            if reply[3:6] != bytes.fromhex("01100c"):
-                raise RuntimeError(f"unexpected controller reply {reply.hex()}")
-            store = (
-                Path(os.environ["SystemRoot"]) / "System32/DriverStore/FileRepository"
-            )
-            files = list(store.glob("mtkbtfilter.inf_*/mtkbt.dat"))
-            if len(files) != 1:
-                raise RuntimeError("Expected one installed MediaTek driver package")
-            sections = image_sections(files[0].read_bytes())
-            if not sections:
-                raise RuntimeError("empty firmware")
-            for spec, data in sections:
-                for _ in range(20):
-                    status, _ = wmt(h, 1, 0, b"\0" + spec)
-                    if status != 1:
-                        break
-                    time.sleep(0.1)
-                print("MT6639 section", len(data), "status", status)
-                if status == 2:
-                    continue
-                if status != 0:
-                    raise RuntimeError("controller refused section")
-                for i in range(0, len(data), 250):
-                    flag = 1 if not i else 3 if i + 250 >= len(data) else 2
-                    result, _ = wmt(h, 1, flag, data[i : i + 250])
-                    if result:
-                        raise RuntimeError(f"chunk status {result}")
-            time.sleep(0.1)
-            print("MT6639 setup", wmt(h, 0x55, 2, bytes.fromhex("020103030301")))
-            print("Bluetooth on", wmt(h, 6, 0, b"\1"))
-            time.sleep(0.25)
+def open_controller(ctx, wait_ready):
+    # WinUSB can be assigned before the interface is published. Retry only
+    # discovery and the read-only chip check, never a controller write.
+    deadline = time.monotonic() + (1 if wait_ready else 0)
+    while True:
+        try:
+            device = ctx.getByVendorIDAndProductID(0x0489, 0xE110)
+            if device:
+                handle = device.open()
+                try:
+                    handle.claimInterface(0)
+                    chip = handle.controlRead(
+                        0xC0, 0x63, 0x7001, 0x0200, 4, timeout=1000
+                    )
+                    if chip != bytes.fromhex("39660000"):
+                        raise RuntimeError("Expected MT6639")
+                    return handle
+                except BaseException:
+                    handle.close()
+                    raise
+            if time.monotonic() >= deadline:
+                raise RuntimeError("No 0489:E110 adapter")
+        except usb1.USBError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(0.1)
+
+
+def start(*, wait_ready=False):
+    with (
+        usb1.USBContext() as ctx,
+        contextlib.closing(open_controller(ctx, wait_ready)) as h,
+    ):
+        h.controlWrite(0x20, 0, 0, 0, bytes.fromhex("011000"), timeout=1000)
+        reply = h.interruptRead(0x81, 64, timeout=2000)
+        if reply[3:6] == bytes.fromhex("011000"):
+            return
+        if reply[3:6] != bytes.fromhex("01100c"):
+            raise RuntimeError(f"unexpected controller reply {reply.hex()}")
+        store = Path(os.environ["SystemRoot"]) / "System32/DriverStore/FileRepository"
+        files = list(store.glob("mtkbtfilter.inf_*/mtkbt.dat"))
+        if len(files) != 1:
+            raise RuntimeError("Expected one installed MediaTek driver package")
+        sections = image_sections(files[0].read_bytes())
+        if not sections:
+            raise RuntimeError("empty firmware")
+        for spec, data in sections:
+            for _ in range(20):
+                status, _ = wmt(h, 1, 0, b"\0" + spec)
+                if status != 1:
+                    break
+                time.sleep(0.1)
+            print("MT6639 section", len(data), "status", status)
+            if status == 2:
+                continue
+            if status != 0:
+                raise RuntimeError("controller refused section")
+            for i in range(0, len(data), 250):
+                flag = 1 if not i else 3 if i + 250 >= len(data) else 2
+                result, _ = wmt(h, 1, flag, data[i : i + 250])
+                if result:
+                    raise RuntimeError(f"chunk status {result}")
+        time.sleep(0.1)
+        print("MT6639 setup", wmt(h, 0x55, 2, bytes.fromhex("020103030301")))
+        print("Bluetooth on", wmt(h, 6, 0, b"\1"))
+        time.sleep(0.25)
 
 
 if __name__ == "__main__":

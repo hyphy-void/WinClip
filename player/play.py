@@ -113,15 +113,44 @@ def configure(dev):
     manager.on_l2cap_echo_response = received
 
 
-def send_echo(conn, svc, cmd, payload):
+async def exchange_echo(conn, svc, cmd, payload, delay, *, responsive=True):
     manager = conn.device.l2cap_channel_manager
-    manager.send_control_frame(
-        conn,
-        1,
-        l2cap.L2CAP_Echo_Request(
-            identifier=manager.next_identifier(conn), data=frame(svc, cmd, payload)
-        ),
+    request = l2cap.L2CAP_Echo_Request(
+        identifier=manager.next_identifier(conn), data=frame(svc, cmd, payload)
     )
+    if not responsive:
+        manager.send_control_frame(conn, 1, request)
+        await asyncio.sleep(delay)
+        return False
+
+    # Only one media negotiation runs per radio. Install the waiter before
+    # sending and restore the normal handler even on disconnect or timeout.
+    received = asyncio.Event()
+    original = manager.on_l2cap_echo_response
+
+    def response_received(peer, cid, rsp):
+        original(peer, cid, rsp)
+        data = rsp.data
+        if (
+            peer is conn
+            and cid == 1
+            and rsp.identifier == request.identifier
+            and data[:3] == bytes((0xF3, svc, cmd))
+            and crc(data[:-2]) == data[-2:]
+            and fields(data[3:-2])
+        ):
+            received.set()
+
+    manager.on_l2cap_echo_response = response_received
+    try:
+        manager.send_control_frame(conn, 1, request)
+        try:
+            await asyncio.wait_for(received.wait(), delay)
+        except TimeoutError:
+            return False
+        return True
+    finally:
+        manager.on_l2cap_echo_response = original
 
 
 async def negotiate(conn):
@@ -131,27 +160,46 @@ async def negotiate(conn):
     return await negotiate_media(conn)
 
 
-async def negotiate_media(conn):
-    send_echo(conn, 1, 1, tlv(1, SERVICES))
-    await asyncio.sleep(0.08)
-    send_echo(conn, 5, 1, tlv(9, PROFILE))
-    await asyncio.sleep(0.1)
-    send_echo(conn, 9, 1, tlv(35, b"\1"))
-    await asyncio.sleep(0.06)
-    send_echo(
-        conn,
+async def release_signaling(conn, proto):
+    channel = proto.l2cap_channel
+    if (
+        conn.device.connections.get(conn.handle) is conn
+        and channel.state == l2cap.ClassicChannel.State.OPEN
+    ):
+        try:
+            await asyncio.wait_for(channel.disconnect(), 2)
+        except (core.BaseBumbleError, TimeoutError, RuntimeError):
+            pass
+
+
+async def negotiate_media(conn, *, responsive=False):
+    async def echo(svc, cmd, payload, delay):
+        nonlocal responsive
+        # A missing or unrecognized reply selects the original timing for
+        # the remainder of the sequence.
+        responsive = await exchange_echo(
+            conn, svc, cmd, payload, delay, responsive=responsive
+        )
+
+    await echo(1, 1, tlv(1, SERVICES), 0.08)
+    await echo(5, 1, tlv(9, PROFILE), 0.1)
+    await echo(9, 1, tlv(35, b"\1"), 0.06)
+    await echo(
         8,
         10,
         tlv(1, struct.pack("<I", 19))
         + tlv(2, b"\1")
         + tlv(3, struct.pack("<H", 385))
         + tlv(4, struct.pack("<HHH", 280, 280, 280)),
+        0.3,
     )
-    await asyncio.sleep(0.3)
     proto = await avdtp.Protocol.connect(conn)
-    send_echo(conn, 5, 1, tlv(9, PROFILE))
-    await asyncio.sleep(0.2)
-    endpoints = await proto.discover_remote_endpoints()
+    try:
+        await echo(5, 1, tlv(9, PROFILE), 0.2)
+        endpoints = await proto.discover_remote_endpoints()
+    except (Exception, asyncio.CancelledError):
+        await release_signaling(conn, proto)
+        raise
     match = None
     for ep in endpoints:
         for cap in ep.capabilities:
@@ -163,6 +211,7 @@ async def negotiate_media(conn):
                 if ep.tsep == avdtp.AVDTP_TSEP_SNK and info.startswith(V2):
                     match = (proto, ep, info)
     if not match:
+        await release_signaling(conn, proto)
         raise RuntimeError("No L2HC 2.0 sink offered")
     return match
 

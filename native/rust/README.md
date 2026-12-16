@@ -1,6 +1,6 @@
 # WinClip · Rust 原生桌面版
 
-本文介绍默认的双驱动构建。使用 `build.ps1 -UserMode` 可构建不依赖自研内核驱动的桌面版，其硬件限制、安装授权和恢复步骤见[用户态版说明](../usb/README.md)。
+默认构建为[用户态版本](../usb/README.md)。在仓库根目录运行 `setup.cmd` 后执行 `native/rust/build.ps1`。下文仅记录旧双驱动版本，构建时需指定 `-LegacyDrivers`。
 
 Windows 上的 L2HC 协议补丁，由第三方独立开发。
 
@@ -56,7 +56,7 @@ Windows 任务 `L2HC-AudioRepair-v1` 只按需调用系统 PnPUtil 重启 L2HC �
 
 已自行恢复、启动时已静音或未检测到对应录音时不处理。此判断依据时间关联，不能识别谁发起了静音。刚好在录音开始时手动静音 L2HC 应用也可能触发恢复，过短的录音则可能漏检。要持续静音请用托盘静音或耳机主音量。程序不会更改其他应用的静音状态。若仍无声，请在 Windows 音量合成器中检查音乐播放器。
 
-在配置好下文的 Qt 运行环境后，可运行 `cargo test --manifest-path native/rust/Cargo.toml --release --locked audio::recovery -- --include-ignored`。其中实机测试要求已有 L2HC 虚拟耳机，使用独立测试进程的真实回环会话和模拟录音事件，不切换默认设备。
+在配置好下文的 Qt 运行环境后，可运行 `cargo test --manifest-path native/rust/Cargo.toml --no-default-features --release --locked audio::recovery -- --include-ignored`。其中实机测试要求已有 L2HC 虚拟耳机，使用独立测试进程的真实回环会话和模拟录音事件，不切换默认设备。
 
 ## 复现构建
 
@@ -65,16 +65,16 @@ Windows 任务 `L2HC-AudioRepair-v1` 只按需调用系统 PnPUtil 重启 L2HC �
 从仓库根目录运行。需要 PowerShell 7.4+、Rust stable x64 MSVC、VS C++ 工具、Windows SDK 10.0.26100.0。首次构建通过 Scoop 的 aqtinstall 准备 Qt 6.10.2 MSVC 组件，下载到 build/qt。完整打包还需 NSIS 和已通过校验的驱动及安装助手。首次准备驱动见 [native](../README.md)。
 
 ```powershell
-.\native\rust\build.ps1 -PlayerOnly
-.\native\rust\build.ps1
+.\native\rust\build.ps1 -LegacyDrivers -PlayerOnly
+.\native\rust\build.ps1 -LegacyDrivers
 # 本地已有 Cargo 缓存和 Qt SDK 时
-.\native\rust\build.ps1 -Offline
-cargo clippy --manifest-path native/rust/Cargo.toml --release --all-targets --locked -- -D warnings
+.\native\rust\build.ps1 -LegacyDrivers -Offline
+cargo clippy --manifest-path native/rust/Cargo.toml --no-default-features --release --all-targets --locked -- -D warnings
 ```
 
 构建脚本运行 Rust 测试，不安装驱动。可用 `--check` 非独占检查蓝牙接口、WASAPI 和编码器，结果写入日志。退出旧托盘后，`--test-stream` 会独占设备并实际发送 1800 帧系统音频，期间会切换默认媒体输出。
 
-实机往返测试需先退出托盘、停止通话并让目标耳机处于可连接状态。在配置好下文的 Qt 环境后执行 `cargo test --manifest-path native/rust/Cargo.toml --locked --release real_headset_round_trip -- --ignored --nocapture`。测试会实际连接、发送系统音频、断开整副耳机再重连，检查 Windows 蓝牙状态和两次传输的帧数。
+实机往返测试需先退出托盘、停止通话并让目标耳机处于可连接状态。在配置好下文的 Qt 环境后执行 `cargo test --manifest-path native/rust/Cargo.toml --no-default-features --locked --release real_headset_round_trip -- --ignored --nocapture`。测试会实际连接、发送系统音频、断开整副耳机再重连，检查 Windows 蓝牙状态和两次传输的帧数。
 
 ## 液态玻璃界面与对照测试
 
@@ -91,7 +91,7 @@ $oldPlugin=$env:QT_PLUGIN_PATH
 try {
     $env:Path="$qt/bin;$oldPath"
     $env:QT_PLUGIN_PATH="$qt/plugins"
-    cargo test --manifest-path native/rust/Cargo.toml --release --locked render_dashboard -- --ignored
+    cargo test --manifest-path native/rust/Cargo.toml --no-default-features --release --locked render_dashboard -- --ignored
 } finally {
     $env:Path=$oldPath
     $env:QT_PLUGIN_PATH=$oldPlugin
@@ -110,9 +110,9 @@ try {
 实验版将加窗输入折叠到 DCT-IV，用 N/2 点混合基 FFT 和前后旋转计算，复杂度为 O(N log N)。旋转因子按长度缓存，FFT 工作区由线程复用。运行下列命令生成独立的 `build\rust\experimental-fft\WinClip.exe`，不替换默认版及安装包。
 
 ```powershell
-.\native\rust\build.ps1 -ExperimentalFft
-cargo test --manifest-path native/rust/Cargo.toml --locked --release bench_mdct -- --ignored --nocapture
-cargo test --manifest-path native/rust/Cargo.toml --locked --release stereo_tones -- --nocapture
+.\native\rust\build.ps1 -LegacyDrivers -ExperimentalFft
+cargo test --manifest-path native/rust/Cargo.toml --no-default-features --locked --release bench_mdct -- --ignored --nocapture
+cargo test --manifest-path native/rust/Cargo.toml --no-default-features --locked --release stereo_tones -- --nocapture
 ```
 
 2026-12-14，Ryzen 7 9850X3D，Release 版。每档 1000 帧，包含静音、脉冲、常量和伪随机 PCM。三种实现逐帧轮换顺序，计时覆盖一次完整编码调用，排除初始化、音频采集、蓝牙传输。数字为一次复测的中位耗时，单位为微秒。

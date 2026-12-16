@@ -202,6 +202,19 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
     async def test_lost_start_only_acknowledges_start(self):
         self.ep.start.side_effect = TimeoutError
         self.assertEqual(await self.run_commands(words(1)), [0xFFFF])
+        self.assertNotIn("audio up", self.events)
+        self.conn.disconnect.assert_not_called()
+
+    async def test_retry_on_same_link_uses_conservative_echo_timing(self):
+        self.negotiate.side_effect = [TimeoutError(), (self.proto, self.ep, self.info)]
+        self.assertEqual(
+            await self.run_commands(words(1, 1, 0)), [bridge.MEDIA_LOST, 895, 0]
+        )
+        self.assertEqual(
+            [c.kwargs["responsive"] for c in self.negotiate.await_args_list],
+            [True, False],
+        )
+        self.assertEqual(self.events.count("HCI up"), 1)
         self.conn.disconnect.assert_not_called()
 
     async def test_timeout_with_live_windows_link_does_not_report_disconnect(self):
@@ -239,33 +252,87 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        self.assertEqual(self.events, ["HCI up", "audio up", "audio down", "HCI down"])
+        self.assertEqual(self.events, ["HCI up", "HCI down"])
 
     async def test_lost_packet_then_reconnect_without_hci_detach(self):
-        def reconnect(request):
+        def reconnect(request, cancelled):
             if self.dev.connections:
                 return self.conn
             self.radio.media.handle = 8
             return self.link(8)
 
-        def negotiate(conn):
+        def negotiate(conn, **kwargs):
             return play.avdtp.Protocol(Mock(connection=conn)), self.ep, self.info
 
-        def drop_link(_):
-            self.radio.media.handle = None
-            self.dev.connections.clear()
-
-        self.conn.create_l2cap_channel.return_value.write.side_effect = drop_link
+        self.conn.create_l2cap_channel.return_value.write.side_effect = lambda _: (
+            self.drop_link()
+        )
         self.radio.media.wait_connected.side_effect = reconnect
         self.negotiate.side_effect = negotiate
         replies = await self.run_commands(
             words(1) + SEND * 2 + words(2) + SEND + words(0)
         )
         self.assertEqual(replies, [895, 0, bridge.WINDOWS_DOWN, 895, 0, 0])
+        self.assertEqual(
+            [event for event in self.events if isinstance(event, str)],
+            ["HCI up", "audio up", "audio down", "audio up", "audio down", "HCI down"],
+        )
         self.assertEqual(self.negotiate.await_count, 2)
         self.dev.connect.assert_not_called()
         self.assertEqual(self.events.count("HCI up"), 1)
         self.assertEqual(self.events.count("HCI down"), 1)
+
+    async def test_desktop_disconnect_removes_output_before_next_start(self):
+        self.radio.media.wait_connected.side_effect = [self.conn, TimeoutError()]
+        self.conn.disconnect.side_effect = self.drop_link
+        replies = await self.run_commands(words(1, bridge.DISCONNECT, 1))
+        self.assertEqual(replies, [895, bridge.WINDOWS_DOWN, bridge.WINDOWS_DOWN])
+        self.assertEqual(
+            self.events,
+            [
+                "HCI up",
+                "audio up",
+                895,
+                bridge.WINDOWS_DOWN,
+                "audio down",
+                bridge.WINDOWS_DOWN,
+                "HCI down",
+            ],
+        )
+
+    def drop_link(self):
+        self.radio.media.handle = None
+        self.dev.connections.clear()
+
+    async def test_windows_disconnect_while_suspended_removes_output_without_start(
+        self,
+    ):
+        reader, writer = os.pipe()
+        with (
+            os.fdopen(reader, "rb") as src,
+            os.fdopen(writer, "wb", buffering=0) as out,
+            patch.object(sys, "stdin", Mock(buffer=src)),
+        ):
+            out.write(words(0))
+            dst = Mock(
+                write=lambda data: self.events.append(
+                    bridge.read_word(io.BytesIO(data))
+                )
+            )
+            task = asyncio.create_task(bridge.resident_audio("peer", 96000, src, dst))
+            try:
+                async with asyncio.timeout(2):
+                    while 0 not in self.events:
+                        await asyncio.sleep(0.01)
+                    self.drop_link()
+                    while "audio down" not in self.events:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(
+                    self.events, ["HCI up", "audio up", 895, 0, "audio down"]
+                )
+            finally:
+                out.close()
+                await asyncio.wait_for(task, 2)
 
     async def test_desktop_disconnect_releases_only_the_headset(self):
         replies = await self.run_commands(words(1) + SEND + words(bridge.DISCONNECT))
@@ -292,6 +359,98 @@ class ResidentTests(unittest.IsolatedAsyncioTestCase):
         self.radio.on_packet(bytes.fromhex("04 05 04 00 07 00 13"))
         self.assertEqual(self.radio.windows_disconnects, 1)
         self.assertFalse(self.radio.windows_links)
+
+    async def test_cancel_during_link_wait_keeps_radio_and_next_start_aligned(self):
+        reader, writer = os.pipe()
+        with (
+            os.fdopen(reader, "rb") as src,
+            os.fdopen(writer, "wb", buffering=0) as out,
+            patch.object(sys, "stdin", Mock(buffer=src)),
+        ):
+            from windows_media import WindowsMedia
+
+            link = self.radio.media = WindowsMedia(self.dev, b"target")
+            replies = asyncio.Queue()
+            dst = Mock(
+                write=lambda data: replies.put_nowait(
+                    bridge.read_word(io.BytesIO(data))
+                )
+            )
+            async with asyncio.timeout(2):
+                task = asyncio.create_task(
+                    bridge.resident_audio("peer", 96000, src, dst)
+                )
+                try:
+                    self.assertEqual(await replies.get(), bridge.REQUEST_WINDOWS)
+                    out.write(words(4))
+                    self.assertEqual(await replies.get(), bridge.WINDOWS_DOWN)
+                    self.negotiate.assert_not_awaited()
+                    link.handle = 7
+                    self.conn.authenticated = self.conn.encryption = True
+                    out.write(words(1))
+                    self.assertEqual(await replies.get(), 895)
+                    out.write(words(0))
+                    self.assertEqual(await replies.get(), 0)
+                finally:
+                    out.close()
+                    await task
+            self.assertEqual(self.events.count("HCI up"), 1)
+            self.conn.disconnect.assert_not_called()
+
+    async def test_cancel_stalled_media_stage_does_not_wait_for_timeout(self):
+        await self.check_stalled_stage("negotiate")
+        await self.check_stalled_stage("start")
+        self.conn.disconnect.assert_not_called()
+
+    async def check_stalled_stage(self, stage):
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def stall(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.set()
+
+        self.negotiate.side_effect = stall if stage == "negotiate" else None
+        self.ep.start.side_effect = stall if stage == "start" else None
+        reader, writer = os.pipe()
+        with (
+            os.fdopen(reader, "rb") as src,
+            os.fdopen(writer, "wb", buffering=0) as out,
+            patch.object(sys, "stdin", Mock(buffer=src)),
+        ):
+            replies = asyncio.Queue()
+            dst = Mock(
+                write=lambda data: replies.put_nowait(
+                    bridge.read_word(io.BytesIO(data))
+                )
+            )
+            task = asyncio.create_task(bridge.resident_audio("peer", 96000, src, dst))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                out.write(words(4))
+                self.assertEqual(
+                    await asyncio.wait_for(replies.get(), 2), bridge.MEDIA_LOST
+                )
+                self.assertTrue(finished.is_set())
+                self.assertNotIn("audio up", self.events)
+            finally:
+                out.close()
+                if not finished.is_set():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancel_racing_mtu_or_failed_start(self):
+        self.radio.media.wait_connected.side_effect = [
+            TimeoutError(),
+            self.conn,
+            self.conn,
+        ]
+        replies = await self.run_commands(words(1, 4, 1, 4, 1, 0))
+        self.assertEqual(replies, [bridge.MEDIA_LOST, 895, 0, 895, 0])
+        self.conn.disconnect.assert_not_called()
 
     async def test_idle_pipe_wait_is_cancellable_and_detects_eof(self):
         reader, writer = os.pipe()

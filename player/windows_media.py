@@ -8,7 +8,24 @@ from contextlib import asynccontextmanager
 import play
 from avrcp_volume import AbsoluteVolume
 from bumble import hci
+from bumble.host import Host
 from shared_radio import share, word
+
+
+class MediaHost(Host):
+    """Leave the controller's legacy/extended advertising choice to Windows."""
+
+    def supports_command(self, op_code: int) -> bool:
+        # Even these read-only extended advertising probes in Host.reset()
+        # select extended mode until a physical reset. Windows starts with
+        # legacy LE Read Advertising Physical Channel Tx Power (0x2007).
+        # Limit only Bumble's probes, never Windows' HCI command bitmap.
+        if op_code in (
+            hci.HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS_COMMAND,
+            hci.HCI_LE_READ_MAXIMUM_ADVERTISING_DATA_LENGTH_COMMAND,
+        ):
+            return False
+        return super().supports_command(op_code)
 
 
 def media_cid(channels):
@@ -66,17 +83,21 @@ class WindowsMedia:
             self.windows_bond = packet[6] == 0
             self.refresh_ready()
 
-    async def wait_connected(self, request):
+    async def wait_connected(self, request, cancelled=None):
         # Don't page a headset after Windows deliberately dropped it during
         # authentication. Only request a link for a new START on an idle radio.
         generation = self.generation
-        if self.handle is None:
-            request()
+        requested = False
         try:
             async with asyncio.timeout(18):
                 while self.generation == generation:
+                    if cancelled is not None and cancelled():
+                        raise RuntimeError("START cancelled")
                     if (conn := self.secure_connection()) is not None:
                         return conn
+                    if self.handle is None and not requested:
+                        request()
+                        requested = True
                     await asyncio.sleep(0.05)
                 raise RuntimeError("Windows disconnected during START")
         except TimeoutError:
@@ -232,7 +253,8 @@ async def windows_radio(peer):
         discoverable=False,
     )
     async with await play.open_transport("usb:0489:e110") as usb:
-        dev = play.device.Device.from_config_with_hci(config, usb.source, usb.sink)
+        host = MediaHost(controller_source=usb.source, controller_sink=usb.sink)
+        dev = play.device.Device(config=config, host=host)
         play.configure(dev)
         await dev.power_on()
         try:
