@@ -52,7 +52,36 @@ jobs:
       - name: Verify legacy files without uploading
         run: ./tests/install.ps1 -Installer build/rust/WinClip-Setup.exe
 
+  # v0.2.0 ships only the GitHub source archives. The same commit is
+  # built and tested on main before tagging, with no test-ID binaries uploaded.
+  source-archive:
+    if: github.ref == 'refs/tags/v0.2.0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify source release version and archive contents
+        shell: pwsh
+        run: |
+          $version = & ./native/version.ps1
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Expected v$version" }
+          $archive = Join-Path $env:RUNNER_TEMP WinClip.zip
+          git archive --format=zip -o $archive HEAD
+          if ($LASTEXITCODE) { throw 'Cannot create source archive' }
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $files = $zip.Entries.FullName
+            foreach ($path in 'native/rust/Cargo.toml','native/rust/Cargo.lock','native/usb/README.md','CHANGELOG.md') {
+              if ($path -cnotin $files) { throw "Missing $path" }
+            }
+            if ($files -match '\.(exe|msi|dll|sys|pfx|dpapi|log)$|^build/') { throw 'Unexpected binary or local file' }
+          } finally {
+            $zip.Dispose()
+          }
+
   user-mode:
+    if: github.ref != 'refs/tags/v0.2.0'
     name: WinClip (Windows x64)
     outputs:
       manifest: ${{ steps.stage.outputs.manifest }}
@@ -154,7 +183,7 @@ jobs:
           fi
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref != 'refs/tags/v0.2.0'
     needs: user-mode
     runs-on: ubuntu-latest
     permissions:

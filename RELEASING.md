@@ -44,6 +44,8 @@ $env:PIP_CONSTRAINT = "$PWD\native\rust\usb-notices\reviewed.txt"
 
 ## 标签发布
 
+**v0.2.0 仅发布源码。** 在同一提交通过主分支 Windows 检查后推送该标签，工作流会核对版本和源码归档内容。通过后在 GitHub 发布为 Latest，仅保留 GitHub 自动生成的 ZIP 和 tar.gz，不附带本地安装包。以下步骤适用于发布安装包的其他版本。
+
 1. 确认两个 USB 编号获批并完成上述验收后，在 GitHub 仓库的 Settings → Secrets and variables → Actions → Variables 中设置 `WINCLIP_BLUETOOTH_USB_ID` 和 `WINCLIP_AUDIO_USB_ID`。分别填入虚拟蓝牙控制器和音频输出的 `VID:PID`。工作流会拒绝缺失、格式错误、重复、保留或私测编号。脚本无法验证归属，请勿填写尚未获批的申请值。
 2. 更新 CHANGELOG.md 和版本，确认未包含录音、配对资料、日志或本机配置。提交到 main 后等待 Windows 检查通过。在同一提交执行 `$tag = "v$(& native/version.ps1)"`、`git tag -a $tag -m "WinClip $tag"` 和 `git push origin $tag`。不要覆盖已有标签。
 3. 推送 `v*` 标签时工作流核对版本，用 `-ForDistribution` 在干净的 Windows 运行器上构建和测试。通过安装包和设备编号检查后，将同一份候选文件以 `WinClip-x64-Setup.exe` 的名称放入 `build/release-assets/`，附上许可、政策、Qt Base、libusb、libusb1 源码和 SHA-256 清单。标签任务跳过旧双驱动版，任何检查失败都不会切换到旧包。

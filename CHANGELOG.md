@@ -1,9 +1,12 @@
 # 版本记录
 
-## 尚未发布
+## v0.2.0
+
+本次正式版仅提供源码。[下载 v0.2.0 源码](https://github.com/hyphy-void/WinClip/archive/refs/tags/v0.2.0.zip)后，请按[构建指南](native/usb/README.md#从源码构建)在本机生成安装包。正式 USB 设备编号仍在申请中，本地生成的测试包请勿分发。
 
 - WinClip 现在跟随 Windows 的蓝牙连接，耳机回连后自动启用 L2HC。同一块适配器上的其他蓝牙设备可继续由 Windows 管理。
 - 新增独立的 USB Audio 2.0 播放设备，名称沿用耳机蓝牙名称并加上 **(L2HC)**。Windows、WinClip 和耳机可同步媒体音量，默认开启听力保护。
+- 恢复主界面和托盘快捷面板的耳机电量显示。L2HC 启用后，仅在设备页或快捷面板可见时后台读取 Windows 电量，约每 5 秒刷新一次。断开连接后清除读数。
 - 支持识别 FreeClip 一代和二代。已在 FreeClip 2 上验证播放和通话，一代仍待实机验证。
 - 安装器改用独立安装的 USBip，不再附带旧版的两个 WinClip 驱动。首次安装 USBip 后请重启。详见[构建与安装指南](native/usb/README.md#从源码构建)。
 
