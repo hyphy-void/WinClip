@@ -299,7 +299,7 @@ fn disconnected_headset_name() {
     assert!(name().is_some_and(|s| !s.is_empty()));
     assert_eq!(peer(), (0, 0));
 }
-// Query only the hands-free service belonging to the active KMDF peer.
+// Query only the Windows hands-free service for the selected headset.
 pub fn battery(peer: u64) -> Option<u8> {
     let node = peer_node(peer, r"BTHENUM\{0000111E-", "_")?;
     unsafe {

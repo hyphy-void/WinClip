@@ -2,8 +2,10 @@
 //! to the tray thread. Only the top-level windows own memory here.
 use super::*;
 use audio::repair::Action;
+mod shared_battery;
+use shared_battery::SharedBattery;
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::{CString, c_char, c_void},
 };
 type Ptr = *mut c_void;
@@ -526,6 +528,7 @@ struct Dashboard {
     quick_connect: Widget,
     dark: Cell<Option<bool>>,
     power: BatteryCache,
+    shared_power: RefCell<SharedBattery>,
 }
 impl Dashboard {
     fn new() -> Self {
@@ -731,6 +734,7 @@ impl Dashboard {
             quick_connect,
             dark: Cell::new(None),
             power: BatteryCache::default(),
+            shared_power: RefCell::default(),
         };
         view.theme();
         view
@@ -867,7 +871,9 @@ impl Dashboard {
         if let Some(button) = self.calls {
             button.set("visible", i32::from(connected || shared_idle));
         }
-        let power = data.power.filter(|_| connected && !USER_MODE);
+        let power = data
+            .power
+            .filter(|_| connected && (SHARED_USB || !USER_MODE));
         let percent = power.map_or_else(String::new, |v| format!("{v}%"));
         for [icon, label] in [self.battery, self.quick_power] {
             label.text(&percent);
@@ -1026,23 +1032,40 @@ impl Dashboard {
     fn refresh(&self) {
         // Keep synchronous device discovery and chart updates out of the
         // Windows move/size loop. The next tray tick reads the latest history.
-        if self.main.get("inSizeMove") != 0
-            || [self.main, self.quick, self.menu.window]
-                .iter()
-                .all(|w| w.get("visible") == 0)
+        if self.main.get("inSizeMove") != 0 {
+            return;
+        }
+        if [self.main, self.quick, self.menu.window]
+            .iter()
+            .all(|w| w.get("visible") == 0)
         {
+            if SHARED_USB {
+                self.shared_power.borrow_mut().clear();
+            }
             return;
         }
         self.sync();
     }
+    fn battery_visible(&self) -> bool {
+        self.quick.get("visible") != 0
+            || (self.main.get("visible") != 0
+                && self.main.get("minimized") == 0
+                && self.pages.get("currentIndex") == 0)
+    }
     fn sync(&self) {
-        let paused = paused();
+        let (model, paused, peer) = {
+            let state = connection();
+            let peer = state.headset.map(|h| (h.address, state.generation));
+            (state.model(), !state.requested, peer)
+        };
         let streaming = STREAMING.load(SeqCst) && !paused;
         let volume = audio::volume().ok();
         let history = HISTORY.lock().unwrap().clone();
-        let model = connection().model();
         if USER_MODE {
             let (action, status) = usb_status();
+            let now = Instant::now();
+            let active = peer.filter(|_| SHARED_USB && streaming && self.battery_visible());
+            let power = self.shared_power.borrow_mut().poll(now, active);
             self.render(&Snapshot {
                 model,
                 status,
@@ -1050,10 +1073,10 @@ impl Dashboard {
                 volume,
                 installed: false,
                 login: false,
-                power: None,
+                power,
                 streaming,
                 history,
-                now: Instant::now(),
+                now,
             });
             return;
         }
@@ -1536,6 +1559,20 @@ fn render_dashboard() {
                 d.page(page == "settings")
             }
             d.render(&model);
+            if page != "settings" {
+                let parts = if page == "quick" {
+                    d.quick_power
+                } else {
+                    d.battery
+                };
+                for part in parts {
+                    assert_eq!(
+                        part.get("visible") != 0,
+                        SHARED_USB || !USER_MODE,
+                        "{theme}-{page}"
+                    );
+                }
+            }
             let file = format!("../../build/rust-{theme}-{page}.png");
             assert!(unsafe { qt_capture(w.0, c(&file).as_ptr()) });
             if page != "settings" {
@@ -1562,6 +1599,26 @@ fn render_dashboard() {
         );
         assert_eq!(d.quick_volume.bar.get("value"), 56);
         assert!(d.quick_volume.holder.get("enabled") != 0);
+        if SHARED_USB {
+            d.page(false);
+            for (streaming, power, visible) in [
+                (true, None, 0),
+                (true, Some(0), 1),
+                (false, Some(95), 0),
+                (true, Some(100), 1),
+            ] {
+                d.render(&Snapshot {
+                    streaming,
+                    power,
+                    ..model.clone()
+                });
+                for part in d.battery.into_iter().chain(d.quick_power) {
+                    assert_eq!(part.get("visible"), visible);
+                }
+                assert_eq!(d.quick.get("width"), 360);
+            }
+            d.render(&model);
+        }
         let menu = d.menu.window.0;
         unsafe {
             qt_show(d.quick.0, 0);
